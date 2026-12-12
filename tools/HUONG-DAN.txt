@@ -6,4 +6,4 @@ Router-Fast\Router-Fast.cmd giảm thời gian chờ Antigravity xuống tối �
 Cloudflare chứa liên kết xem tình trạng và quản lý Worker. Không dùng trang trạng thái làm URL MCP. Kết nối Claude còn chờ thiết lập.
 Archive\AI-Router-Companion là phiên bản cũ. Tránh chạy đồng thời với QuotaWatch để không mở hai bảng.
 
-Vi tri that: E:\08_AI-chung\AI-API\du-an\tool-rotate-quota (cho cu tren C la loi tat junction).
+Vi tri that: E:\012_project\github\repo-ban-than\tool-rotate-quota (cho cu tren C la loi tat junction).
