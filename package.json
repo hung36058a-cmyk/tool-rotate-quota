@@ -1,0 +1,13 @@
+{
+  "name": "tool-rotate-quota",
+  "version": "1.0.0",
+  "description": "Smart multi-provider AI quota router with Web Dashboard, Claude Desktop MCP, and Claude Code Anthropic proxy",
+  "type": "module",
+  "private": true,
+  "scripts": {
+    "start": "node src/server.mjs",
+    "mcp": "node src/mcp-stdio.mjs",
+    "setup:claude": "node src/setup-claude.mjs",
+    "test": "node --test test/router.test.mjs"
+  }
+}

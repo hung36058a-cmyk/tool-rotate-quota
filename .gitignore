@@ -1,0 +1,7 @@
+# Du lieu rieng: cau hinh, log, ho so trinh duyet, ket qua
+data/
+# Link rieng toi tai khoan Cloudflare
+tools/Cloudflare/
+node_modules/
+*.log
+.env

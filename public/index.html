@@ -1,0 +1,327 @@
+<!DOCTYPE html>
+<html lang="vi" data-theme="dark">
+<head>
+  <meta charset="UTF-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <title>Quota Router</title>
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <div class="widget-shell">
+    <!-- Minimal App Topbar -->
+    <header class="header">
+      <div class="header-left">
+        <span class="status-ring" id="headerDot" title="Trạng thái kết nối"></span>
+        <span class="app-title">Quota Router</span>
+      </div>
+      <div class="header-right">
+        <button class="icon-pill" id="btnPinOnTop" title="Ghim cửa sổ luôn nổi trên cùng (Always on Top)">📌</button>
+        <button class="icon-pill" id="btnPopMini" title="Mở thành cửa sổ mini riêng">⧉</button>
+        <button class="icon-pill" id="btnThemeToggle" title="Đổi giao diện Sáng / Tối">☀</button>
+      </div>
+    </header>
+
+    <!-- Bottom/Top Clean Segmented Navigation -->
+    <nav class="nav-bar">
+      <button class="nav-btn active" data-view="home">Điều khiển</button>
+      <button class="nav-btn" data-view="providers">Nguồn &amp; Key</button>
+      <button class="nav-btn" data-view="activity">Hoạt động <span class="nav-badge hidden" id="activeCountBadge">0</span></button>
+      <button class="nav-btn" data-view="tools">Test</button>
+    </nav>
+
+    <!-- ==================== VIEW 1: MINI CONTROL HOME ==================== -->
+    <main class="view active" id="view-home">
+      <!-- Hero Card: Crystal-clear Active Model & Quota Source -->
+      <section class="hero-card" id="heroCard">
+        <div class="hero-top">
+          <span class="hero-eyebrow" id="heroStatusLabel">Sẵn sàng nhận lệnh từ Claude</span>
+          <span class="quota-tag tag-external" id="heroQuotaTag">Ngoài acc chính</span>
+        </div>
+
+        <div class="hero-model" id="heroModelName">Chưa chạy lượt nào</div>
+        <div class="hero-source" id="heroSourceLine">Gửi 1 câu trong Claude Desktop để thấy nguồn quota đang chạy</div>
+
+        <!-- Inline live streaming snippet (only shown while actively thinking!) -->
+        <div class="hero-live-box hidden" id="heroLiveBox">
+          <div class="hero-live-bar">
+            <span class="pulse-dot"></span>
+            <span id="heroLiveMeta">Đang sinh câu trả lời...</span>
+          </div>
+          <pre class="hero-live-text" id="heroLiveText"></pre>
+        </div>
+
+        <div class="hero-metrics">
+          <div class="metric">
+            <span class="metric-val val-green" id="statExternal">0</span>
+            <span class="metric-lbl">Tiết kiệm</span>
+          </div>
+          <div class="metric-sep"></div>
+          <div class="metric">
+            <span class="metric-val val-blue" id="statFailover">0</span>
+            <span class="metric-lbl">Tự nhảy</span>
+          </div>
+          <div class="metric-sep"></div>
+          <div class="metric">
+            <span class="metric-val val-amber" id="statMainFallback">0</span>
+            <span class="metric-lbl">Acc chính</span>
+          </div>
+          <div class="metric-sep"></div>
+          <div class="metric">
+            <span class="metric-val" id="statTokens">0</span>
+            <span class="metric-lbl">Token</span>
+          </div>
+        </div>
+      </section>
+
+      <!-- Quick Controls Card -->
+      <section class="card">
+        <div class="ctrl-block">
+          <div class="ctrl-label">Chế độ chạy</div>
+          <div class="seg-group" id="modeSegmented">
+            <button class="seg-item" data-mode="auto">Tự động</button>
+            <button class="seg-item" data-mode="manual">Ghim tay</button>
+            <button class="seg-item seg-amber" data-mode="claude_main">Claude chính</button>
+          </div>
+        </div>
+
+        <div class="ctrl-block">
+          <div class="ctrl-label">Mức độ Model <span class="ctrl-hint">(khi 1 key có nhiều model)</span></div>
+          <div class="seg-group seg-4" id="tierSegmented">
+            <button class="seg-item" data-tier="auto">✨ Tự chọn</button>
+            <button class="seg-item" data-tier="fast">⚡ Nhẹ</button>
+            <button class="seg-item" data-tier="balanced">⚖️ Vừa</button>
+            <button class="seg-item" data-tier="heavy">🔥 Nặng</button>
+          </div>
+        </div>
+
+        <div class="ctrl-block">
+          <div class="ctrl-label">Chọn nhanh Model cụ thể <span class="ctrl-hint">(ép dùng ngay lượt tới)</span></div>
+          <select id="quickModelPicker" class="clean-select"></select>
+        </div>
+
+        <div class="toggle-list">
+          <label class="toggle-row">
+            <span>
+              <strong>Tiết kiệm quota bài dài</strong>
+              <small>Bài dài hiện ở tab Hoạt động, chỉ trả tóm tắt về Claude</small>
+            </span>
+            <input type="checkbox" id="chkEconomy" class="switch" />
+          </label>
+          <label class="toggle-row">
+            <span>
+              <strong>Tự hiện Widget khi mở Claude</strong>
+              <small>Tự bật cửa sổ mini này đặt cạnh Claude Desktop</small>
+            </span>
+            <input type="checkbox" id="chkAutoPopup" class="switch" />
+          </label>
+        </div>
+      </section>
+
+      <!-- Compact Active Queue Summary -->
+      <section class="card">
+        <div class="card-head">
+          <span class="ctrl-label" style="margin:0;">Hàng đợi ưu tiên hiện tại</span>
+          <button class="text-btn" id="btnGoProviders">Quản lý &amp; thêm key →</button>
+        </div>
+        <div id="miniQueueList" class="mini-queue"></div>
+      </section>
+    </main>
+
+    <!-- ==================== VIEW 2: PROVIDERS & KEYS ==================== -->
+    <main class="view" id="view-providers">
+      <div class="toolbar">
+        <button class="btn btn-primary" id="btnAddProvider">+ Thêm nguồn mới</button>
+        <button class="btn btn-ghost" id="btnResetAllCooldown">↻ Xoá Cooldown</button>
+      </div>
+      <div id="providerList" class="provider-list"></div>
+    </main>
+
+    <!-- ==================== VIEW 3: LIVE ACTIVITY & OUTPUTS ==================== -->
+    <main class="view" id="view-activity">
+      <div class="subtabs">
+        <button class="subtab active" data-subtab="streams">Đang chạy</button>
+        <button class="subtab" data-subtab="history">Lịch sử</button>
+        <button class="subtab" data-subtab="outputs">Bài dài đã lưu</button>
+      </div>
+
+      <div class="subpane active" id="subpane-streams">
+        <div id="activeStreamsContainer" class="stack"></div>
+      </div>
+
+      <div class="subpane" id="subpane-history">
+        <div id="historyList" class="stack"></div>
+      </div>
+
+      <div class="subpane" id="subpane-outputs">
+        <div id="savedOutputsList" class="stack"></div>
+      </div>
+    </main>
+
+    <!-- ==================== VIEW 4: PLAYGROUND & CONNECT ==================== -->
+    <main class="view" id="view-tools">
+      <section class="card">
+        <div class="ctrl-label">Test nhanh qua Router</div>
+        <textarea id="pgPrompt" rows="3" placeholder="Nhập câu hỏi test (ví dụ: So sánh nhanh Python và Node.js)..."></textarea>
+        <div class="btn-row" style="margin-top:8px;">
+          <button class="btn btn-primary" id="btnPgSingle">▶ Chạy 1 lượt</button>
+          <button class="btn btn-ghost" id="btnPgParallel">⚡ 2 Agent song song</button>
+        </div>
+        <pre id="pgResult" class="code-box hidden" style="margin-top:10px;"></pre>
+      </section>
+
+      <section class="card">
+        <div class="ctrl-label">Lệnh dán vào Claude Desktop (Personal preferences / Project)</div>
+        <pre class="code-box" id="claudePromptSnippet">Bạn là trợ lý giữ trí nhớ và điều phối. Để tiết kiệm hạn mức tài khoản Claude chính:
+- Với mọi câu hỏi cần suy nghĩ, viết bài, phân tích, dịch hoặc viết code: gọi ngay tool `router_think` (truyền câu hỏi vào `prompt`, chọn mức `complexity` là `fast` / `balanced` / `heavy` theo độ khó, và tóm tắt ngữ cảnh vào `context_summary`). Giữ dòng `⚡ [Quota: ...]` ở đầu câu trả lời.
+- Khi cần chạy 2 hoặc nhiều agent song song: gọi `router_parallel`.
+- Khi tôi hỏi đang dùng bên nào hoặc muốn đổi model: gọi `router_status` hoặc `router_switch`.
+- Chỉ tự trả lời bằng hạn mức Claude chính khi `router_think` trả về `[USE_CLAUDE_MAIN]` hoặc khi tôi yêu cầu trực tiếp.</pre>
+        <button class="btn btn-ghost btn-sm" id="btnCopyPrompt" style="margin-top:8px;">📋 Copy đoạn lệnh Claude Desktop</button>
+      </section>
+
+      <section class="card">
+        <div class="ctrl-label">Cắm thêm Claude Code (tuỳ chọn — 0% quota acc chính)</div>
+        <pre class="code-box" id="claudeCodeSnippet">$env:ANTHROPIC_BASE_URL="http://127.0.0.1:8787"
+$env:ANTHROPIC_API_KEY="local-quota-router"
+claude</pre>
+        <button class="btn btn-ghost btn-sm" id="btnCopyClaudeCode" style="margin-top:8px;">📋 Copy lệnh PowerShell</button>
+      </section>
+    </main>
+  </div>
+
+  <!-- Modal: Add / Edit Provider -->
+  <div class="modal-backdrop hidden" id="providerModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="modalTitle">Thêm nguồn mới</h3>
+        <button class="icon-pill" id="btnCloseModal">✕</button>
+      </div>
+      <form id="providerForm" class="modal-body">
+        <input type="hidden" id="fId" />
+
+        <div class="preset-bar">
+          <button type="button" class="chip" data-preset="anthropic-multi">Claude Key (Nhiều Model)</button>
+          <button type="button" class="chip" data-preset="gemini-api">Gemini API</button>
+          <button type="button" class="chip" data-preset="deepseek">DeepSeek API</button>
+          <button type="button" class="chip" data-preset="openrouter">OpenRouter</button>
+          <button type="button" class="chip" data-preset="openai">OpenAI API</button>
+          <button type="button" class="chip" data-preset="agy-cli">Antigravity CLI</button>
+          <button type="button" class="chip" data-preset="codex-cli">Codex CLI</button>
+          <button type="button" class="chip" data-preset="deepseek-harness">DeepSeek Harness</button>
+        </div>
+
+        <div class="field">
+          <label>Tên hiển thị</label>
+          <input type="text" id="fName" required placeholder="VD: Claude API ngoài (Haiku/Sonnet/Opus)" />
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label>Loại Adapter</label>
+            <select id="fType">
+              <option value="openai-compat">OpenAI-Compatible (OpenAI, DeepSeek, OpenRouter...)</option>
+              <option value="anthropic-api">Anthropic Claude API</option>
+              <option value="gemini-api">Google Gemini API</option>
+              <option value="agy-cli">Antigravity CLI (agy)</option>
+              <option value="codex-cli">Codex CLI (ChatGPT Plus/Pro)</option>
+              <option value="deepseek-harness">DeepSeek Harness (dsh)</option>
+              <option value="gemini-cli">Gemini CLI</option>
+            </select>
+          </div>
+          <div class="field" id="fBaseUrlWrap">
+            <label>Base URL</label>
+            <input type="text" id="fBaseUrl" placeholder="https://api.anthropic.com" />
+          </div>
+        </div>
+
+        <!-- Multi-Model Tier Mapping -->
+        <div class="tier-box" id="fModelsSection">
+          <div class="card-head" style="margin-bottom:8px;">
+            <label style="margin:0;">Phân bổ Model theo độ khó (1 key dùng nhiều model)</label>
+            <button type="button" class="text-btn hidden" id="btnFetchModels">↻ Tải DS Model từ API</button>
+          </div>
+          <datalist id="modelSuggestionsList"></datalist>
+          <div class="tier-inputs">
+            <div class="field">
+              <label>⚡ Nhẹ (fast)</label>
+              <input type="text" id="fModelFast" list="modelSuggestionsList" placeholder="VD: claude-haiku-4-5-20251001" />
+            </div>
+            <div class="field">
+              <label>⚖️ Vừa (balanced)</label>
+              <input type="text" id="fModelBalanced" list="modelSuggestionsList" placeholder="VD: claude-sonnet-4-5-20250929" />
+            </div>
+            <div class="field">
+              <label>🔥 Nặng (heavy)</label>
+              <input type="text" id="fModelHeavy" list="modelSuggestionsList" placeholder="VD: claude-opus-4-6" />
+            </div>
+          </div>
+        </div>
+
+        <div class="field-grid hidden" id="fCliWrap">
+          <div class="field">
+            <label>Lệnh CLI</label>
+            <input type="text" id="fCliCommand" placeholder="agy / codex / dsh" />
+          </div>
+          <div class="field">
+            <label>Tham số tuỳ chỉnh (để trống dùng chuẩn)</label>
+            <input type="text" id="fCliArgs" placeholder="Để trống dùng chuẩn" />
+          </div>
+        </div>
+
+        <div class="field-grid">
+          <div class="field">
+            <label>Xoay nhiều Key</label>
+            <select id="fKeyStrategy">
+              <option value="round-robin">Xoay vòng đều (Round-Robin)</option>
+              <option value="sequential">Dùng cạn từng key</option>
+            </select>
+          </div>
+          <div class="field check-stack">
+            <label class="check-item"><input type="checkbox" id="fEnabled" checked /> Bật nguồn này</label>
+            <label class="check-item"><input type="checkbox" id="fIsMainFallback" /> Dự phòng sau cùng</label>
+          </div>
+        </div>
+
+        <!-- API Keys -->
+        <div id="fKeysSection">
+          <div class="card-head" style="margin-bottom:6px;">
+            <label style="margin:0;">Danh sách API Keys</label>
+            <button type="button" class="text-btn" id="btnAddKeyRow">+ Thêm 1 key</button>
+          </div>
+          <div id="fKeyRows" class="key-rows"></div>
+          <div class="field" style="margin-top:8px;">
+            <label>Dán nhanh nhiều key (mỗi dòng 1 key)</label>
+            <textarea id="fBulkKeys" rows="2" placeholder="sk-xxxx1&#10;sk-xxxx2"></textarea>
+          </div>
+        </div>
+
+        <div class="modal-foot">
+          <button type="button" class="btn btn-danger hidden" id="btnDeleteProvider">Xoá</button>
+          <div class="spacer"></div>
+          <button type="button" class="btn btn-ghost" id="btnCancelModal">Huỷ</button>
+          <button type="submit" class="btn btn-primary">Lưu lại</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: View Full Output -->
+  <div class="modal-backdrop hidden" id="outputModal">
+    <div class="modal">
+      <div class="modal-head">
+        <h3 id="outputModalTitle">Nội dung đầy đủ</h3>
+        <div style="display:flex;gap:6px;">
+          <button class="btn btn-primary btn-sm" id="btnCopyFullOutput">📋 Copy</button>
+          <button class="icon-pill" id="btnCloseOutputModal">✕</button>
+        </div>
+      </div>
+      <div class="modal-body">
+        <pre id="outputModalText" class="code-box" style="max-height:68vh;"></pre>
+      </div>
+    </div>
+  </div>
+
+  <div id="toastContainer" class="toast-wrap"></div>
+  <script src="/app.js"></script>
+</body>
+</html>

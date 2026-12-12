@@ -1,0 +1,178 @@
+{
+  "server": {
+    "host": "127.0.0.1",
+    "port": 8787
+  },
+  "routing": {
+    "mode": "auto",
+    "pinnedProviderId": "",
+    "fallbackOnPinnedError": true,
+    "outputMode": "full",
+    "economyCharThreshold": 1500,
+    "showSourceBadge": true,
+    "defaultCooldownSec": {
+      "rate_limit": 65,
+      "quota_exhausted": 3600,
+      "auth_error": 86400,
+      "transient": 20
+    }
+  },
+  "providers": [
+    {
+      "id": "gemini-api-pool",
+      "name": "Google Gemini API (Pool Free/Paid)",
+      "type": "gemini-api",
+      "enabled": true,
+      "priority": 1,
+      "isMainFallback": false,
+      "baseUrl": "https://generativelanguage.googleapis.com/v1beta",
+      "model": "gemini-2.5-flash",
+      "keyStrategy": "round-robin",
+      "timeoutMs": 120000,
+      "apiKeys": [
+        {
+          "id": "gemini-key-1",
+          "label": "Gemini Key #1",
+          "key": "",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "deepseek-pool",
+      "name": "DeepSeek API",
+      "type": "openai-compat",
+      "enabled": true,
+      "priority": 2,
+      "isMainFallback": false,
+      "baseUrl": "https://api.deepseek.com/v1",
+      "model": "deepseek-chat",
+      "keyStrategy": "round-robin",
+      "timeoutMs": 120000,
+      "apiKeys": [
+        {
+          "id": "deepseek-key-1",
+          "label": "DeepSeek Key #1",
+          "key": "",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "openrouter-pool",
+      "name": "OpenRouter / API Bên Thứ 3",
+      "type": "openai-compat",
+      "enabled": true,
+      "priority": 3,
+      "isMainFallback": false,
+      "baseUrl": "https://openrouter.ai/api/v1",
+      "model": "google/gemini-2.5-flash",
+      "keyStrategy": "round-robin",
+      "timeoutMs": 120000,
+      "extraHeaders": {
+        "HTTP-Referer": "http://127.0.0.1:8787",
+        "X-Title": "AI Quota Router"
+      },
+      "apiKeys": [
+        {
+          "id": "openrouter-key-1",
+          "label": "OpenRouter Key #1",
+          "key": "",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "openai-api-pool",
+      "name": "OpenAI API",
+      "type": "openai-compat",
+      "enabled": false,
+      "priority": 4,
+      "isMainFallback": false,
+      "baseUrl": "https://api.openai.com/v1",
+      "model": "gpt-4o-mini",
+      "keyStrategy": "round-robin",
+      "timeoutMs": 120000,
+      "apiKeys": [
+        {
+          "id": "openai-key-1",
+          "label": "OpenAI Key #1",
+          "key": "",
+          "enabled": true
+        }
+      ]
+    },
+    {
+      "id": "agy-cli-pro",
+      "name": "Antigravity CLI (agy)",
+      "type": "agy-cli",
+      "enabled": true,
+      "priority": 4,
+      "isMainFallback": false,
+      "model": "",
+      "cliCommand": "agy",
+      "cliArgs": [],
+      "timeoutMs": 180000,
+      "apiKeys": []
+    },
+    {
+      "id": "codex-cli-pro",
+      "name": "Codex CLI (Gói ChatGPT Plus / Pro)",
+      "type": "codex-cli",
+      "enabled": true,
+      "priority": 5,
+      "isMainFallback": false,
+      "model": "",
+      "cliCommand": "codex",
+      "cliArgs": [],
+      "timeoutMs": 180000,
+      "apiKeys": []
+    },
+    {
+      "id": "deepseek-harness-cli",
+      "name": "DeepSeek Harness (dsh)",
+      "type": "deepseek-harness",
+      "enabled": false,
+      "priority": 6,
+      "isMainFallback": false,
+      "model": "",
+      "cliCommand": "dsh",
+      "cliArgs": [],
+      "timeoutMs": 180000,
+      "apiKeys": []
+    },
+    {
+      "id": "gemini-cli-pro",
+      "name": "Gemini CLI (Gói Google / AI Pro)",
+      "type": "gemini-cli",
+      "enabled": false,
+      "priority": 7,
+      "isMainFallback": false,
+      "model": "",
+      "cliCommand": "gemini",
+      "cliArgs": [],
+      "timeoutMs": 180000,
+      "apiKeys": []
+    },
+    {
+      "id": "claude-main-fallback",
+      "name": "Anthropic Claude API (Dự phòng sau cùng)",
+      "type": "anthropic-api",
+      "enabled": false,
+      "priority": 99,
+      "isMainFallback": true,
+      "baseUrl": "https://api.anthropic.com",
+      "model": "claude-sonnet-4-20250514",
+      "keyStrategy": "sequential",
+      "timeoutMs": 120000,
+      "apiKeys": [
+        {
+          "id": "claude-key-1",
+          "label": "Claude Main Key",
+          "key": "",
+          "enabled": true
+        }
+      ]
+    }
+  ]
+}
