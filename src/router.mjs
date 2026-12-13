@@ -78,12 +78,12 @@ export class QuotaRouter {
     this.state = state;
   }
 
-  buildCandidates({ preferredProviderId = '', allowToolsOnly = false, includeCoolingFallback = false } = {}) {
+  buildCandidates({ preferredProviderId = '', allowToolsOnly = false, includeCoolingFallback = false, preview = false } = {}) {
     const cfg = this.configStore.get();
     const { routing, providers } = cfg;
 
     const enabledProviders = providers.filter((p) => {
-      if (!p.enabled) return false;
+      if (!p.enabled || (routing.mode === 'round_robin' && p.isMainFallback)) return false;
       if (allowToolsOnly && isCliProvider(p.type)) return false;
       if (isCliProvider(p.type)) return true;
       return p.apiKeys.some((k) => k.enabled && k.key && k.key.trim().length > 0);
@@ -118,6 +118,11 @@ export class QuotaRouter {
       orderedProviders = [...nonFallback, ...mainFallbacks];
     }
 
+    const rotate = routing.mode === 'round_robin' && !preferredProviderId;
+    if (rotate && this.lastAssigned) {
+      const start = nonFallback.findIndex(p => p.id === this.lastAssigned) + 1;
+      orderedProviders = [...nonFallback.slice(start), ...nonFallback.slice(0, start), ...mainFallbacks];
+    }
     const readyCandidates = [];
     const coolingCandidates = [];
 
@@ -136,7 +141,7 @@ export class QuotaRouter {
       if (validKeys.length === 0) continue;
 
       let rotatedKeys = validKeys;
-      if (provider.keyStrategy === 'round-robin' && validKeys.length > 1) {
+      if (!preview && provider.keyStrategy === 'round-robin' && validKeys.length > 1) {
         const startIdx = this.state.nextCursor(provider.id, validKeys.length);
         rotatedKeys = [...validKeys.slice(startIdx), ...validKeys.slice(0, startIdx)];
       }
@@ -150,7 +155,7 @@ export class QuotaRouter {
       }
     }
 
-    if (includeCoolingFallback && readyCandidates.length === 0) {
+    if (!rotate && includeCoolingFallback && readyCandidates.length === 0) {
       const recoverable = coolingCandidates.filter(({ provider, keyEntry }) => {
         const h = this.state.getKeyHealth(provider.id, keyEntry.id);
         return h.errorCategory !== 'auth_error';
@@ -163,6 +168,10 @@ export class QuotaRouter {
       return recoverable;
     }
 
+    // Reserve before the first await so simultaneous calls get different providers.
+    if (rotate && !preview && readyCandidates.length && !readyCandidates[0].provider.isMainFallback) {
+      this.lastAssigned = readyCandidates[0].provider.id;
+    }
     return readyCandidates;
   }
 

@@ -141,7 +141,7 @@ async function api(url, method = 'GET', body = null) {
 
 // ---------- Theme ----------
 function initTheme() {
-  const saved = localStorage.getItem('qr_theme') || 'dark';
+  const saved = localStorage.getItem('qr_theme') || 'light';
   document.documentElement.setAttribute('data-theme', saved);
   document.getElementById('btnThemeToggle').textContent = saved === 'dark' ? '☀' : '☾';
 }
@@ -206,39 +206,17 @@ function renderHero() {
   } else {
     heroCard.classList.remove('is-running');
     liveBox.classList.add('hidden');
-    const mode = state.config?.routing?.mode;
-
-    if (mode === 'claude_main') {
-      dot.className = 'status-ring warn';
-      statusLbl.textContent = 'Chế độ hiện tại';
-      quotaTag.className = 'quota-tag tag-main';
-      quotaTag.textContent = 'Acc Claude chính';
-      modelEl.textContent = 'Claude Desktop';
-      sourceEl.textContent = 'Đang nhường cho Claude chính tự trả lời trực tiếp';
-    } else if (state.lastActive) {
-      const isMain = state.lastActive.isMainFallback;
-      dot.className = isMain ? 'status-ring warn' : 'status-ring ok';
-      statusLbl.textContent = `Vừa chạy lúc ${fmtTime(state.lastActive.at)}`;
-      quotaTag.className = isMain ? 'quota-tag tag-main' : 'quota-tag tag-external';
-      quotaTag.textContent = isMain ? 'Dự phòng cuối' : 'Quota ngoài acc chính';
-      modelEl.textContent = state.lastActive.model || state.lastActive.providerName;
-      sourceEl.textContent = `Trừ quota: ${state.lastActive.providerName} · ${state.lastActive.keyLabel}`;
-    } else {
-      dot.className = 'status-ring ok';
-      statusLbl.textContent = 'Sẵn sàng kết nối Claude Desktop';
-      quotaTag.className = 'quota-tag tag-external';
-      quotaTag.textContent = 'Ngoài acc chính';
-      const firstReady = (state.config?.providers || []).find((p) => p.enabled && !p.isMainFallback && (CLI_TYPES.has(p.type) || p.apiKeys.some((k) => k.enabled && k.hasKey)));
-      if (firstReady) {
-        modelEl.textContent = firstReady.models?.balanced || firstReady.model || firstReady.name;
-        sourceEl.textContent = `Lượt tới sẽ ưu tiên: ${firstReady.name}`;
-      } else {
-        modelEl.textContent = 'Chưa có nguồn nào bật';
-        sourceEl.textContent = 'Vào tab "Nguồn & Key" để bật hoặc dán API key';
-      }
-    }
+    const last = state.history[0];
+    const visible = last && last.id !== localStorage.getItem('qr_reset');
+    const failed = visible && last.status !== 'completed';
+    dot.className = failed ? 'status-ring warn' : 'status-ring ok';
+    statusLbl.textContent = visible ? 'Lượt cuối · ' + fmtTime(last.finishedAt) : 'Model lượt cuối';
+    modelEl.textContent = visible ? last.activeModel || last.activeProviderName || 'Chưa chọn được model' : 'Chưa có lượt mới';
+    sourceEl.textContent = visible ? [last.activeProviderName, last.status === 'claude_main' ? 'Chuyển về Claude' :
+      failed ? 'Thất bại' : 'Thành công', (last.latencyMs/1000).toFixed(1)+' s'].filter(Boolean).join(' · ')
+      : 'Gửi yêu cầu để xem nguồn xử lý.';
   }
-
+  document.getElementById('resetLast').disabled = running.length > 0 || !state.history.length || state.history[0].id === localStorage.getItem('qr_reset');
   const s = state.stats || {};
   document.getElementById('statExternal').textContent = fmtCompact(s.externalHandled);
   document.getElementById('statFailover').textContent = fmtCompact(s.failoverCount);
@@ -250,7 +228,7 @@ function renderControls() {
   if (!state.config) return;
   const { routing, providers } = state.config;
 
-  document.querySelectorAll('#modeSegmented .seg-item').forEach((b) => {
+  document.querySelectorAll('#modeSegmented .seg-item, #mainChoice').forEach((b) => {
     b.classList.toggle('active', b.dataset.mode === routing.mode);
   });
   document.querySelectorAll('#tierSegmented .seg-item').forEach((b) => {
@@ -267,7 +245,7 @@ function renderControls() {
       ? `${routing.pinnedProviderId}::${routing.pinnedModel || ''}`
       : 'AUTO';
 
-  let html = `<option value="AUTO" ${currentVal === 'AUTO' ? 'selected' : ''}>🌊 Tự động theo hàng đợi &amp; độ khó (${TIER_LABELS[routing.tierMode || 'auto']})</option>`;
+  let html = `<option value="AUTO" ${currentVal === 'AUTO' ? 'selected' : ''}>${routing.mode === "round_robin" ? "Xoay đều" : "Theo cài đặt"} (${TIER_LABELS[routing.tierMode || 'auto']})</option>`;
 
   for (const p of providers) {
     const isCli = CLI_TYPES.has(p.type);
@@ -633,14 +611,15 @@ document.getElementById('btnPopMini').onclick = async () => {
   toast('Đã mở cửa sổ mini riêng đặt cạnh Claude!', 'ok');
 };
 
-document.querySelectorAll('#modeSegmented .seg-item').forEach((b) => {
+document.querySelectorAll('#modeSegmented .seg-item, #mainChoice').forEach((b) => {
   b.onclick = async () => {
     const mode = b.dataset.mode;
     const patch = { mode };
     if (mode === 'manual' && !state.config?.routing?.pinnedProviderId && state.config?.providers?.length) {
       patch.pinnedProviderId = state.config.providers[0].id;
     }
-    if (mode === 'auto') {
+    if (mode === 'auto' || mode === 'round_robin') {
+      patch.pinnedProviderId = '';
       patch.pinnedModel = '';
     }
     await api('/api/routing', 'PATCH', patch);
@@ -983,3 +962,32 @@ document.getElementById('btnCopyFullOutput').onclick = async () => {
 
 initTheme();
 connectSse();
+
+document.getElementById('resetLast').onclick = () => {
+  if (state.history.length) localStorage.setItem('qr_reset', state.history[0].id);
+  renderHero();
+};
+window.addEventListener('storage', e => { if (e.key === 'qr_reset') renderHero(); });
+const quickForm = document.getElementById('quickSend');
+const question = document.getElementById('question');
+const sendQuick = document.getElementById('submitQuick');
+question.onkeydown = e => {
+  if (e.key !== 'Enter' || e.shiftKey || e.isComposing || e.keyCode === 229 || e.ctrlKey || e.altKey || e.metaKey) return;
+  e.preventDefault();
+  if (!e.repeat && !sendQuick.disabled) quickForm.requestSubmit();
+};
+quickForm.onsubmit = async e => {
+  e.preventDefault();
+  const prompt = question.value.trim();
+  if (!prompt || sendQuick.disabled) return;
+  const out = document.getElementById('quickReply');
+  out.hidden = false;
+  sendQuick.disabled = true;
+  out.textContent = 'Đang gửi…';
+  try {
+    const {result} = await api('/api/playground', 'POST', {prompt});
+    out.textContent = result.useClaudeMain ? result.reason : result.text;
+    if (!result.useClaudeMain && question.value.trim() === prompt) question.value = '';
+  } catch (err) { out.textContent = err.message; }
+  finally { sendQuick.disabled = false; }
+};

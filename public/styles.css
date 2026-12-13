@@ -783,3 +783,25 @@ input:focus, select:focus, textarea:focus { outline: none; border-color: var(--a
 @media (max-width: 460px) {
   .field-grid { grid-template-columns: 1fr; }
 }
+
+[data-theme="dark"] {
+  --bg:#262624; --surface:#30302e; --surface-2:#393936; --text:#f4f1ea;
+  --muted:#bbb8af; --accent:#ed9575; --accent-soft:#d9775726;
+}
+[data-theme="light"] { --bg:#faf9f5; --accent:#a24528; --muted:#68655e; }
+.widget-shell { max-width:680px; }
+.app-title,.hero-model { font-family:Georgia,serif; font-weight:500; }
+.app-title { font-size:21px; }
+.hero-card,.hero-card.is-running { background:none; border:0; box-shadow:none; padding:16px 4px; }
+.hero-card::before,.hero-card::after,#heroQuotaTag { display:none; }
+.hero-model { color:var(--text); font-size:clamp(24px,5vw,34px); overflow-wrap:anywhere; }
+summary { padding:12px 2px; color:var(--muted); cursor:pointer; }
+#quickSend { background:var(--surface); border-radius:21px; box-shadow:0 5px 16px #33220009; padding:15px; }
+#quickSend:focus-within { border-color:var(--accent); }
+#question { border:0; resize:vertical; line-height:1.5; font-family:inherit; font-size:16px; background:transparent; color:var(--text); width:100%; outline:none; padding:5px; }
+#quickSend .card-head { display:flex; gap:8px; align-items:center; justify-content:space-between; margin:0; }
+#quickSend small { color:var(--muted); }
+#submitQuick { color:white; background:#bb5736; border:0; padding:9px 15px; cursor:pointer; border-radius:12px; white-space:nowrap; }
+button:disabled { opacity:.5; cursor:default; }
+#quickReply { font:15px/1.6 "Segoe UI",sans-serif; white-space:pre-wrap; overflow-wrap:anywhere; border-top:1px solid var(--border); padding-top:14px; }
+#modeSegmented .active,#mainChoice.active,.nav-btn.active { background:var(--accent-soft); color:var(--accent); }

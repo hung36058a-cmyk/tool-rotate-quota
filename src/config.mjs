@@ -80,7 +80,7 @@ export function normalizeConfig(raw) {
     port: Number(cfg.server?.port) || 8787,
   };
   cfg.routing = {
-    mode: ['auto', 'manual', 'claude_main'].includes(cfg.routing?.mode)
+    mode: ['auto', 'round_robin', 'manual', 'claude_main'].includes(cfg.routing?.mode)
       ? cfg.routing.mode
       : 'auto',
     tierMode: ['auto', 'fast', 'balanced', 'heavy'].includes(cfg.routing?.tierMode)

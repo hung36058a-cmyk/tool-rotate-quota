@@ -85,7 +85,9 @@ export function createRouterServer({ configPath } = {}) {
     const method = req.method || 'GET';
 
     // Basic local CORS support for dashboard tools
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    if (req.headers.origin && req.headers.origin !== 'http://' + req.headers.host) {
+      return sendJson(res, 403, { error: 'Local dashboard only' });
+    }
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta');
     if (method === 'OPTIONS') {
@@ -246,7 +248,11 @@ export function createRouterServer({ configPath } = {}) {
             allowClaudeMainSignal: true,
           }
         );
-        return sendJson(res, 200, { ok: true, result });
+        const safe = result.useClaudeMain ? { useClaudeMain: true, reason: result.reason } : {
+          provider: { name: result.provider.name }, model: result.model || result.provider.model,
+          latencyMs: result.latencyMs, text: result.text
+        };
+        return sendJson(res, 200, { ok: true, result: safe });
       }
 
       // --- Read saved full output (Economy mode) ---

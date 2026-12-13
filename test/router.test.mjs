@@ -507,3 +507,26 @@ test('End-to-end AI Quota Router: failover, cooldown, live switch, parallel, eco
   assert.ok(!JSON.stringify(snap).includes('sk-good-02'));
   assert.ok(!JSON.stringify(snap).includes('anth-main-1'));
 });
+
+import { QuotaRouter } from '../src/router.mjs';
+test('rotation balances providers, skips cooling keys, previews do not advance', () => {
+  const providers = ['a','b','c','main'].map((id, priority) => ({
+    id, priority, enabled:true, type:'openai-compat', isMainFallback:id==='main',
+    apiKeys:[{id:'1',key:'mock',enabled:true}]
+  }));
+  providers[0].apiKeys.push({id:'2',key:'mock',enabled:true});
+  const routing = {mode:'round_robin'};
+  let cooling = '';
+  const router = new QuotaRouter({get:()=>({providers,routing})},{isInCooldown:id=>id===cooling});
+  const pick = (opts={}) => router.buildCandidates(opts)[0]?.provider.id;
+  assert.deepEqual([pick(),pick({preview:true}),pick(),pick(),pick()],['a','b','b','c','a']);
+  cooling='b';
+  assert.equal(pick(),'c');
+  assert.equal(pick({preferredProviderId:'c'}),'c');
+  assert.equal(pick(),'a');
+  routing.mode='auto';
+  assert.equal(pick(),'a');
+  routing.mode='manual';
+  routing.pinnedProviderId='c';
+  assert.equal(pick(),'c');
+});

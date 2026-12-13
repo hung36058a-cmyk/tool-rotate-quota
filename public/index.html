@@ -1,5 +1,5 @@
 <!DOCTYPE html>
-<html lang="vi" data-theme="dark">
+<html lang="vi" data-theme="light">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
@@ -35,7 +35,8 @@
       <section class="hero-card" id="heroCard">
         <div class="hero-top">
           <span class="hero-eyebrow" id="heroStatusLabel">Sẵn sàng nhận lệnh từ Claude</span>
-          <span class="quota-tag tag-external" id="heroQuotaTag">Ngoài acc chính</span>
+          <span class="quota-tag tag-external" hidden id="heroQuotaTag">Ngoài acc chính</span>
+          <button id="resetLast" class="text-btn" title="Ẩn lượt cuối trên trình duyệt này">↺ Reset</button>
         </div>
 
         <div class="hero-model" id="heroModelName">Chưa chạy lượt nào</div>
@@ -50,10 +51,10 @@
           <pre class="hero-live-text" id="heroLiveText"></pre>
         </div>
 
-        <div class="hero-metrics">
+        <details><summary>Thống kê phiên</summary><div class="hero-metrics">
           <div class="metric">
             <span class="metric-val val-green" id="statExternal">0</span>
-            <span class="metric-lbl">Tiết kiệm</span>
+            <span class="metric-lbl">Lượt ngoài</span>
           </div>
           <div class="metric-sep"></div>
           <div class="metric">
@@ -71,19 +72,29 @@
             <span class="metric-lbl">Token</span>
           </div>
         </div>
+        </details>
       </section>
 
+      <form id="quickSend" class="card">
+        <textarea id="question" aria-label="Yêu cầu" placeholder="Ông muốn hỏi gì?" rows="3" required></textarea>
+        <div class="card-head"><small>Enter gửi · Shift + Enter xuống dòng</small>
+          <button id="submitQuick" type="submit">Gửi ↑</button></div>
+        <pre id="quickReply" aria-live="polite" hidden></pre>
+      </form>
       <!-- Quick Controls Card -->
       <section class="card">
         <div class="ctrl-block">
           <div class="ctrl-label">Chế độ chạy</div>
           <div class="seg-group" id="modeSegmented">
-            <button class="seg-item" data-mode="auto">Tự động</button>
+            <button class="seg-item" data-mode="round_robin">Xoay đều</button>
+            <button class="seg-item" data-mode="auto">Ưu tiên</button>
             <button class="seg-item" data-mode="manual">Ghim tay</button>
-            <button class="seg-item seg-amber" data-mode="claude_main">Claude chính</button>
+
           </div>
         </div>
 
+        <details><summary>Model và tùy chọn</summary>
+        <button class="seg-item seg-amber" id="mainChoice" data-mode="claude_main">Claude chính</button>
         <div class="ctrl-block">
           <div class="ctrl-label">Mức độ Model <span class="ctrl-hint">(khi 1 key có nhiều model)</span></div>
           <div class="seg-group seg-4" id="tierSegmented">
@@ -115,16 +126,17 @@
             <input type="checkbox" id="chkAutoPopup" class="switch" />
           </label>
         </div>
+        </details>
       </section>
 
-      <!-- Compact Active Queue Summary -->
+      <details><summary>Thứ tự nguồn</summary>
       <section class="card">
         <div class="card-head">
           <span class="ctrl-label" style="margin:0;">Hàng đợi ưu tiên hiện tại</span>
           <button class="text-btn" id="btnGoProviders">Quản lý &amp; thêm key →</button>
         </div>
         <div id="miniQueueList" class="mini-queue"></div>
-      </section>
+      </section></details>
     </main>
 
     <!-- ==================== VIEW 2: PROVIDERS & KEYS ==================== -->
