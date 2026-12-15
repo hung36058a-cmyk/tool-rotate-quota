@@ -1,0 +1,7 @@
+{
+  "inferenceProvider": "gateway",
+  "inferenceGatewayBaseUrl": "http://127.0.0.1:8787",
+  "inferenceGatewayApiKey": "quota-router-local-only",
+  "inferenceGatewayAuthScheme": "bearer",
+  "inferenceModels": ["claude-opus-5-5"]
+}

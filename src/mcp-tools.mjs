@@ -9,6 +9,19 @@ const TIER_LABELS = {
 
 export const MCP_TOOLS = [
   {
+    name: 'router_sync_context',
+    description: 'Khi người dùng yêu cầu đồng bộ trí nhớ, lưu tóm tắt của cuộc chat này vào Quota Router trên máy. Chỉ gồm mục tiêu, sở thích liên quan, quyết định và việc đang làm. Không gửi bí mật hay lịch sử không liên quan. In nguyên mã [QR:...] nhận được vào chat.',
+    inputSchema: {
+      type: 'object',
+      properties: {
+        title: { type: 'string', description: 'Tên ngắn cho cuộc chat.' },
+        thread_id: { type: 'string', description: 'Chỉ dùng 16 ký tự hex trong mã [QR:...] của chính cuộc chat này. Bỏ trống để tạo mới.' },
+        context_summary: { type: 'string', minLength: 1, maxLength: 2000 },
+      },
+      required: ['context_summary'],
+    },
+  },
+  {
     name: 'router_think',
     description:
       'Gửi yêu cầu suy nghĩ, phân tích, viết bài, dịch thuật hoặc viết code sang kho API bên thứ 3 & CLI ngoài theo thứ tự ưu tiên (tiết kiệm tối đa hạn mức tài khoản Claude chính). Tự động chọn model phù hợp độ khó (fast/balanced/heavy), xoay key và chuyển hãng mượt mà nếu hết hạn mức.',
@@ -158,9 +171,18 @@ function formatSourceLine(result) {
   return `⚡ [Quota: ${result.provider.name} (${result.keyEntry.label}) | Model: ${result.model}${tierTxt} | ${sec}s${failoverNote}]`;
 }
 
-export async function executeMcpTool(name, args = {}, { router, configStore, state }) {
+export async function executeMcpTool(name, args = {}, { router, configStore, state, memory }) {
   const cfg = configStore.get();
   const dashboardUrl = `http://${cfg.server.host}:${cfg.server.port}`;
+
+  if (name === 'router_sync_context') {
+    try {
+      const id = memory.importClaude(args);
+      return { content: [{ type: 'text', text: '[QR:' + id + '] Đã lưu ngữ cảnh vào bộ nhớ router trên máy.' }] };
+    } catch (err) {
+      return { isError: true, content: [{ type: 'text', text: err.message }] };
+    }
+  }
 
   if (name === 'router_open_dashboard') {
     if (state.hasMiniWindowOpen()) {
@@ -201,6 +223,9 @@ export async function executeMcpTool(name, args = {}, { router, configStore, sta
   }
 
   if (name === 'router_switch') {
+    if (cfg.routing.mode === 'manual' && !cfg.routing.fallbackOnPinnedError) {
+      return { isError: true, content: [{ type: 'text', text: 'Nguồn đang khóa. Đổi model hoặc bỏ khóa trong popup.' }] };
+    }
     const patch = {};
     if (args.mode && ['auto', 'manual', 'claude_main'].includes(args.mode)) {
       patch.mode = args.mode;
@@ -281,8 +306,11 @@ export async function executeMcpTool(name, args = {}, { router, configStore, sta
         complexity: args.complexity || '',
         allowClaudeMainSignal: true,
       }
-    );
+    ).catch(err => ({ error: err.message }));
 
+    if (result.error) {
+      return { isError: true, content: [{ type: 'text', text: 'Router thất bại. Chỉ báo lỗi, không tự trả lời bằng Claude chính. ' + result.error }] };
+    }
     if (result.useClaudeMain) {
       return {
         content: [

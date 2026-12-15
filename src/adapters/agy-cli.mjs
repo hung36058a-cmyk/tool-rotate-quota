@@ -136,6 +136,7 @@ export function callAgyCli({ provider, request, onDelta }) {
         stopReason: 'end_turn',
         model: provider.model || 'agy-cli',
         usage: {
+          estimated: true,
           inputTokens: Math.ceil(promptText.length / 4),
           outputTokens: Math.ceil(cleanText.length / 4),
         },

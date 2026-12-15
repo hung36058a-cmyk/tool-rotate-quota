@@ -90,7 +90,7 @@ export async function callAnthropicApi({ provider, apiKey, request, onDelta }) {
     throw classifyHttpError(res.status, errText, res.headers);
   }
 
-  if (!useStream || !res.body) {
+  if (!useStream || !res.body || /application\/json/i.test(res.headers.get('content-type') || '')) {
     const json = await res.json();
     let text = '';
     const toolCalls = [];
@@ -128,6 +128,12 @@ export async function callAnthropicApi({ provider, apiKey, request, onDelta }) {
       return;
     }
     const type = parsed.type || eventName;
+    if (type === 'error') {
+      throw new ProviderError('Gateway upstream stream error: ' + (parsed.error?.type || 'api_error'), {
+        category: parsed.error?.type === 'rate_limit_error' ? 'rate_limit' : 'transient',
+        retryable: true,
+      });
+    }
     if (type === 'message_start' && parsed.message) {
       resolvedModel = parsed.message.model || resolvedModel;
       usage.inputTokens = parsed.message.usage?.input_tokens || usage.inputTokens;
@@ -146,6 +152,7 @@ export async function callAnthropicApi({ provider, apiKey, request, onDelta }) {
       }
     } else if (type === 'message_delta') {
       if (parsed.delta?.stop_reason) stopReason = parsed.delta.stop_reason;
+      if (parsed.usage?.input_tokens) usage.inputTokens = parsed.usage.input_tokens;
       if (parsed.usage?.output_tokens) usage.outputTokens = parsed.usage.output_tokens;
     }
   });

@@ -103,6 +103,52 @@
       ]
     },
     {
+      "id": "chatgpt-business-pool",
+      "name": "ChatGPT Business (3 seats)",
+      "type": "codex-cli",
+      "enabled": false,
+      "priority": 3,
+      "isMainFallback": false,
+      "baseUrl": "",
+      "model": "",
+      "keyStrategy": "round-robin",
+      "rotation": {
+        "mode": "round-robin",
+        "intervalSec": 300,
+        "perRequests": 5
+      },
+      "antiBan": {
+        "enabled": true,
+        "minIntervalMs": 4000,
+        "maxIntervalMs": 9000,
+        "maxRpm": 15
+      },
+      "timeoutMs": 120000,
+      "cliCommand": "codex",
+      "cliArgs": [],
+      "apiKeys": [],
+      "seats": [
+        {
+          "id": "seat-1",
+          "label": "Seat 1",
+          "cliHome": "E:\\012_project\\github\\repo-ban-than\\tool-rotate-quota\\data\\codex-seats\\seat-1",
+          "enabled": true
+        },
+        {
+          "id": "seat-2",
+          "label": "Seat 2",
+          "cliHome": "E:\\012_project\\github\\repo-ban-than\\tool-rotate-quota\\data\\codex-seats\\seat-2",
+          "enabled": true
+        },
+        {
+          "id": "seat-3",
+          "label": "Seat 3",
+          "cliHome": "E:\\012_project\\github\\repo-ban-than\\tool-rotate-quota\\data\\codex-seats\\seat-3",
+          "enabled": true
+        }
+      ]
+    },
+    {
       "id": "agy-cli-pro",
       "name": "Antigravity CLI (agy)",
       "type": "agy-cli",

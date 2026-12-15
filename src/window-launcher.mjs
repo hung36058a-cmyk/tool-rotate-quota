@@ -13,13 +13,17 @@ function runWidgetScript(args) {
       'powershell.exe',
       ['-NoProfile', '-ExecutionPolicy', 'Bypass', '-WindowStyle', 'Hidden', '-File', WIDGET_PS1, ...args],
       {
-        detached: true,
-        stdio: 'ignore',
+        // Windows PowerShell can exit 0 before -File when detached or when
+        // both output streams have null handles. Keep real pipes until exit.
+        detached: false,
+        stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         shell: false,
       }
     );
-    child.unref();
+    child.stdout.resume();
+    child.stderr.on('data', chunk => process.stderr.write(chunk));
+    child.on('error', err => console.error('Quota Router popup:', err.message));
     return true;
   } catch {
     return false;
@@ -38,4 +42,8 @@ export function openMiniDashboardWindow(url) {
   const miniUrl = url.includes('?') ? `${url}&mini=1` : `${url}/?mini=1`;
   const profileDir = path.join(DATA_DIR, 'edge-widget');
   return runWidgetScript(['-Action', 'open', '-Url', miniUrl, '-ProfileDir', profileDir]);
+}
+
+export function minimizeMiniDashboardWindow() {
+  return runWidgetScript(['-Action', 'minimize']);
 }

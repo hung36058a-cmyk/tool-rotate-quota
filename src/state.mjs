@@ -3,6 +3,7 @@ import path from 'node:path';
 import { EventEmitter } from 'node:events';
 import { OUTPUTS_DIR, ensureDataDirs, generateId } from './config.mjs';
 import { isCliProvider } from './adapters/index.mjs';
+import { nextRotationIndex, RateLimiter } from './anti-ban.mjs';
 
 export class RouterState extends EventEmitter {
   constructor(configStore) {
@@ -10,6 +11,8 @@ export class RouterState extends EventEmitter {
     this.configStore = configStore;
     this.keyHealth = new Map(); // `${providerId}::${keyId}` -> health obj
     this.rrCursors = new Map(); // providerId -> index
+    this.rotationState = new Map(); // providerId -> { index, sinceAt, uses }
+    this.rateLimiter = new RateLimiter();
     this.activeRequests = new Map(); // reqId -> live request obj
     this.history = []; // last 100 requests
     this.savedOutputs = new Map(); // outputId -> { id, title, providerName, model, text, createdAt, filePath }
@@ -21,6 +24,8 @@ export class RouterState extends EventEmitter {
       failoverCount: 0,
       totalInputTokens: 0,
       totalOutputTokens: 0,
+      estimated: false,
+      missingUsage: false,
     };
     this.sseClients = new Set();
   }
@@ -107,6 +112,8 @@ export class RouterState extends EventEmitter {
 
     this.stats.totalInputTokens += inTok;
     this.stats.totalOutputTokens += outTok;
+    if (usage?.estimated) this.stats.estimated = true;
+    if (!inTok && !outTok) this.stats.missingUsage = true;
     if (provider.isMainFallback) {
       this.stats.mainFallbackHandled += 1;
     } else {
@@ -134,6 +141,58 @@ export class RouterState extends EventEmitter {
     const current = this.rrCursors.get(providerId) || 0;
     this.rrCursors.set(providerId, (current + 1) % totalKeys);
     return current % totalKeys;
+  }
+
+  // Auto-rotate aware key ordering. round-robin keeps the legacy nextCursor behaviour;
+  // time/requests modes hold one key until the window elapses, then advance. The chosen
+  // key is placed first, the remaining keys stay in order as failover.
+  selectRotation(provider, validKeys) {
+    const total = validKeys.length;
+    if (total <= 1) return validKeys;
+
+    const rotation = provider.rotation || { mode: 'round-robin', intervalSec: 300, perRequests: 5 };
+    if (rotation.mode === 'round-robin') {
+      const startIdx = this.nextCursor(provider.id, total);
+      return [...validKeys.slice(startIdx), ...validKeys.slice(0, startIdx)];
+    }
+
+    let st = this.rotationState.get(provider.id);
+    if (!st) {
+      st = { index: 0, sinceAt: Date.now(), uses: 0 };
+      this.rotationState.set(provider.id, st);
+    }
+
+    const next = nextRotationIndex({
+      mode: rotation.mode,
+      totalKeys: total,
+      currentIndex: st.index,
+      sinceAt: st.sinceAt,
+      uses: st.uses,
+      intervalSec: rotation.intervalSec,
+      perRequests: rotation.perRequests,
+    });
+
+    if (next !== st.index) {
+      st.index = next;
+      st.sinceAt = Date.now();
+      st.uses = 0;
+    }
+    st.uses += 1;
+
+    return [...validKeys.slice(st.index), ...validKeys.slice(0, st.index)];
+  }
+
+  // Throttle a key before firing when its provider has antiBan enabled.
+  // Returns the number of milliseconds actually waited (0 when disabled or no wait needed).
+  async enforceAntiBan(providerId, keyId, antiBan) {
+    if (!antiBan?.enabled) return 0;
+    const key = `${providerId}::${keyId || 'default'}`;
+    const delay = this.rateLimiter.nextDelayMs(key, antiBan);
+    if (delay > 0) {
+      await new Promise((resolve) => setTimeout(resolve, delay));
+    }
+    this.rateLimiter.record(key);
+    return delay;
   }
 
   startRequest({ source = 'mcp', label = 'Chat', promptPreview = '' }) {

@@ -2,6 +2,7 @@ import fs from 'node:fs';
 import path from 'node:path';
 import crypto from 'node:crypto';
 import { fileURLToPath } from 'node:url';
+import { normalizeAntiBan, normalizeRotation } from './anti-ban.mjs';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 export const ROOT_DIR = path.resolve(__dirname, '..');
@@ -80,6 +81,7 @@ export function normalizeConfig(raw) {
     port: Number(cfg.server?.port) || 8787,
   };
   cfg.routing = {
+    quotaMode: ['gateway', 'hybrid', 'pro'].includes(cfg.routing?.quotaMode) ? cfg.routing.quotaMode : 'hybrid',
     mode: ['auto', 'manual', 'claude_main'].includes(cfg.routing?.mode)
       ? cfg.routing.mode
       : 'auto',
@@ -89,6 +91,7 @@ export function normalizeConfig(raw) {
     pinnedProviderId: cfg.routing?.pinnedProviderId || '',
     pinnedModel: cfg.routing?.pinnedModel || '',
     fallbackOnPinnedError: cfg.routing?.fallbackOnPinnedError !== false,
+    blockMainFallback: cfg.routing?.blockMainFallback !== false,
     outputMode: ['full', 'economy'].includes(cfg.routing?.outputMode)
       ? cfg.routing.outputMode
       : 'full',
@@ -119,9 +122,22 @@ export function normalizeConfig(raw) {
         ? [...new Set(p.availableModels.map((m) => String(m).trim()).filter(Boolean))]
         : [],
       keyStrategy: p.keyStrategy === 'sequential' ? 'sequential' : 'round-robin',
+      rotation: normalizeRotation(p.rotation),
+      antiBan: normalizeAntiBan(p.antiBan),
       timeoutMs: Number(p.timeoutMs) || 120000,
       cliCommand: p.cliCommand || '',
       cliArgs: Array.isArray(p.cliArgs) ? p.cliArgs : [],
+      cliHome: typeof p.cliHome === 'string' ? p.cliHome.trim() : '',
+      seats: Array.isArray(p.seats)
+        ? p.seats
+            .map((s, sIdx) => ({
+              id: s.id || generateId('seat'),
+              label: s.label || `Seat ${sIdx + 1}`,
+              cliHome: typeof s.cliHome === 'string' ? s.cliHome.trim() : '',
+              enabled: s.enabled !== false,
+            }))
+            .filter((s) => s.cliHome)
+        : [],
       extraHeaders: p.extraHeaders && typeof p.extraHeaders === 'object' ? p.extraHeaders : {},
       apiKeys: Array.isArray(p.apiKeys)
         ? p.apiKeys.map((k, kIdx) => ({
@@ -181,6 +197,7 @@ export class ConfigStore {
   getSanitized() {
     const cfg = structuredClone(this.config);
     for (const provider of cfg.providers) {
+      delete provider.extraHeaders;
       provider.apiKeys = provider.apiKeys.map((k) => ({
         id: k.id,
         label: k.label,

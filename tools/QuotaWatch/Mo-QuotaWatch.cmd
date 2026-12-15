@@ -1,6 +1,6 @@
 @echo off
-if not exist "%LOCALAPPDATA%\ClaudeQuotaWatch\QuotaWatch.exe" goto install
-start "" "%LOCALAPPDATA%\ClaudeQuotaWatch\QuotaWatch.exe"
+if not exist "%~dp0..\..\data\QuotaWatch.exe" goto install
+start "" "%~dp0..\..\data\QuotaWatch.exe" show
 exit /b
 :install
 call "%~dp0Cai-QuotaWatch.cmd"

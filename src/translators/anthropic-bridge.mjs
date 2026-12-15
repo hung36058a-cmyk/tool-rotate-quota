@@ -135,6 +135,7 @@ export async function handleAnthropicMessages(reqBody, res, router, abortSignal)
   if (!unified.stream) {
     const result = await router.execute(unified, {
       source: 'proxy-anthropic',
+      externalOnly: true,
       label: `Proxy (${reqBody.model || 'claude-code'})`,
       promptPreview: preview,
     });
@@ -180,6 +181,7 @@ export async function handleAnthropicMessages(reqBody, res, router, abortSignal)
   try {
     const result = await router.execute(unified, {
       source: 'proxy-anthropic',
+      externalOnly: true,
       label: `Proxy Stream (${reqBody.model || 'claude-code'})`,
       promptPreview: preview,
       onDelta: (chunk) => {
@@ -250,7 +252,7 @@ export async function handleAnthropicMessages(reqBody, res, router, abortSignal)
         stop_reason: result.stopReason || (result.toolCalls?.length ? 'tool_use' : 'end_turn'),
         stop_sequence: null,
       },
-      usage: { output_tokens: result.usage?.outputTokens || 0 },
+      usage: { input_tokens: result.usage?.inputTokens || 0, output_tokens: result.usage?.outputTokens || 0 },
     });
     writeSse(res, 'message_stop', { type: 'message_stop' });
     res.end();

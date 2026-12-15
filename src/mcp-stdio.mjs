@@ -95,32 +95,47 @@ function sendError(id, code, message) {
   sendJsonRpc({ jsonrpc: '2.0', id, error: { code, message } });
 }
 
+let heartbeat;
+function startHeartbeat() {
+  if (heartbeat) return;
+  const base = getServerBaseUrl();
+  let reconnecting = false;
+  const beat = async () => {
+    if (reconnecting) return;
+    try {
+      const r = await fetch(base + '/api/claude/heartbeat', {
+        method: 'POST', signal: AbortSignal.timeout(2500),
+      });
+      await r.body?.cancel();
+    } catch {
+      reconnecting = true;
+      try { await ensureRouterRunning(); } catch (err) { logErr(err.message); }
+      finally { reconnecting = false; }
+    }
+  };
+  beat();
+  heartbeat = setInterval(beat, 5000);
+  heartbeat.unref();
+}
+
 async function handleRpc(msg) {
   if (!msg || typeof msg !== 'object') return;
   const { id, method, params } = msg;
   logErr(`RPC recv: ${method} (id=${id ?? 'notif'})`);
 
   // Notifications have no id and expect no response
-  if (method === 'notifications/initialized' || method === 'notifications/cancelled') {
-    return;
-  }
+  if (method === 'notifications/initialized') return startHeartbeat();
+  if (method === 'notifications/cancelled') return;
 
   try {
     if (method === 'initialize') {
       // Warm up router daemon and launch right-docked Mini Widget directly from Claude Desktop's interactive session
       ensureRouterRunning()
         .then(async (baseUrl) => {
-          const cfg = configStore.load();
-          if (cfg.routing.autoOpenDashboard === false) return;
-          const check = await fetch(`${baseUrl}/api/open-dashboard`, {
-            method: 'POST',
-            headers: { 'Content-Type': 'application/json' },
-            body: JSON.stringify({ checkOnly: true }),
-            signal: AbortSignal.timeout(2500),
-          })
-            .then((r) => r.json())
-            .catch(() => ({ shouldOpen: true }));
-          if (check.shouldOpen) {
+          // The tray can reserve an auto-open slot even when no window appears.
+          // The widget script serializes launches and restores an existing popup.
+          const { autoOpenDashboard } = await callServerJson('/api/ping');
+          if (autoOpenDashboard ?? configStore.load().routing.autoOpenDashboard) {
             logErr(`Launching right-docked Mini Widget at ${baseUrl}`);
             openMiniDashboardWindow(baseUrl);
           }
