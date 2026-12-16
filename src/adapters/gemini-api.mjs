@@ -143,7 +143,9 @@ export async function callGeminiApi({ provider, apiKey, request, onDelta }) {
   let finishReason = '';
   const usage = { inputTokens: 0, outputTokens: 0 };
 
+  let resolvedModel = model;
   const consumeChunk = (json) => {
+    if (json.modelVersion) resolvedModel = json.modelVersion;
     if (json.usageMetadata) {
       usage.inputTokens = json.usageMetadata.promptTokenCount || usage.inputTokens;
       usage.outputTokens = json.usageMetadata.candidatesTokenCount || usage.outputTokens;
@@ -184,7 +186,7 @@ export async function callGeminiApi({ provider, apiKey, request, onDelta }) {
     text: fullText,
     toolCalls,
     stopReason: toolCalls.length > 0 ? 'tool_use' : finishReason === 'MAX_TOKENS' ? 'max_tokens' : 'end_turn',
-    model,
+    model: resolvedModel,
     usage,
   };
 }

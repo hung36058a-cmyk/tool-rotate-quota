@@ -1,3 +1,5 @@
+import { scanClaude } from './setup-claude.mjs';
+import { listCodexModels } from './adapters/codex-cli.mjs';
 import http from 'node:http';
 import fs from 'node:fs';
 import path from 'node:path';
@@ -5,6 +7,7 @@ import { fileURLToPath } from 'node:url';
 import { ConfigStore, ROOT_DIR } from './config.mjs';
 import { RouterState } from './state.mjs';
 import { QuotaRouter } from './router.mjs';
+import { ChatMemory } from './chat-memory.mjs';
 import { MCP_TOOLS, executeMcpTool } from './mcp-tools.mjs';
 import {
   handleAnthropicMessages,
@@ -13,6 +16,7 @@ import {
 import {
   openMiniDashboardWindow,
   focusMiniDashboardWindow,
+  minimizeMiniDashboardWindow,
   setMiniWindowAlwaysOnTop,
 } from './window-launcher.mjs';
 
@@ -54,6 +58,10 @@ function readBodyJson(req, limitBytes = 15 * 1024 * 1024) {
   });
 }
 
+function publicResult({ provider, keyEntry, ...rest }) {
+  return { ...rest, provider: provider && { id: provider.id, name: provider.name }, keyLabel: keyEntry?.label };
+}
+
 function sendJson(res, status, data) {
   res.writeHead(status, { 'Content-Type': 'application/json; charset=utf-8' });
   res.end(JSON.stringify(data));
@@ -69,7 +77,7 @@ function serveStatic(reqPath, res) {
     return;
   }
   const ext = path.extname(fullPath);
-  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream' });
+  res.writeHead(200, { 'Content-Type': MIME_TYPES[ext] || 'application/octet-stream', 'Cache-Control': 'no-cache' });
   fs.createReadStream(fullPath).pipe(res);
 }
 
@@ -77,15 +85,28 @@ export function createRouterServer({ configPath } = {}) {
   const configStore = new ConfigStore(configPath);
   const state = new RouterState(configStore);
   const router = new QuotaRouter(configStore, state);
+  const memory = new ChatMemory(path.join(path.dirname(configStore.configPath), 'chat-memory'), router, state);
   let lastAutoPopupAt = 0;
+  let lastHeartbeat = 0;
+  let codexModels = [];
+  let refreshModelsAt = 0;
 
   const server = http.createServer(async (req, res) => {
     const urlObj = new URL(req.url || '/', `http://${req.headers.host || '127.0.0.1'}`);
     const pathname = urlObj.pathname;
     const method = req.method || 'GET';
 
-    // Basic local CORS support for dashboard tools
-    res.setHeader('Access-Control-Allow-Origin', '*');
+    // Dashboard actions are for local clients only. Other websites must not edit Desktop settings.
+    const messagesApi = ['/v1/messages', '/messages', '/v1/messages/count_tokens'].includes(pathname);
+    if (pathname.startsWith('/api/') || messagesApi) {
+      const host = req.headers.host;
+      const local = ['127.0.0.1', '::1', '::ffff:127.0.0.1'].includes(req.socket.remoteAddress);
+      if (!local || !/^(127\.0\.0\.1|localhost|\[::1\])(:\d+)?$/i.test(host)
+          || (req.headers.origin && req.headers.origin !== 'http://' + host)
+          || req.headers['sec-fetch-site'] === 'cross-site') {
+        return sendJson(res, 403, { error: 'Chỉ cho phép dashboard trên máy này.' });
+      }
+    } else res.setHeader('Access-Control-Allow-Origin', '*');
     res.setHeader('Access-Control-Allow-Methods', 'GET, POST, PUT, PATCH, DELETE, OPTIONS');
     res.setHeader('Access-Control-Allow-Headers', 'Content-Type, Authorization, x-api-key, anthropic-version, anthropic-beta');
     if (method === 'OPTIONS') {
@@ -102,7 +123,72 @@ export function createRouterServer({ configPath } = {}) {
     try {
       // --- Health ping ---
       if (method === 'GET' && pathname === '/api/ping') {
-        return sendJson(res, 200, { ok: true, time: Date.now() });
+        return sendJson(res, 200, { ok: true, time: Date.now(), shortcutVersion: 1, gatewayExternalOnly: true, autoOpenDashboard: configStore.get().routing.autoOpenDashboard });
+      }
+
+      if (method === 'POST' && pathname === '/api/shortcut/status') {
+        const { registered, phase } = await readBodyJson(req, 256);
+        const next = ['reading', 'review', 'sending', 'copy'].includes(phase) ? phase : '';
+        const changed = memory.registered !== (registered === true) || memory.shortcutPhase !== next
+          || Date.now() - memory.lastShortcut >= 10000;
+        memory.lastShortcut = Date.now();
+        memory.registered = registered === true;
+        memory.shortcutPhase = next;
+        if (changed) state.broadcast('shortcut_status', {
+          shortcut: memory.registered ? 'ready' : 'inactive', shortcutPhase: next,
+        });
+        return sendJson(res, 200, { ok: true });
+      }
+      if (method === 'GET' && pathname === '/api/memory') {
+        const id = urlObj.searchParams.get('id');
+        if (id) return sendJson(res, 200, memory.read(id));
+        const routing = configStore.get().routing;
+        return sendJson(res, 200, {
+          threads: memory.list(),
+          sources: [...new Set(router.buildCandidates({ preview: true, externalOnly: true }).map(c => c.provider.name))],
+          locked: routing.mode === 'manual' && !routing.fallbackOnPinnedError,
+          model: routing.mode === 'manual' ? routing.pinnedModel : '',
+        });
+      }
+      if (method === 'POST' && pathname === '/api/memory') {
+        const body = await readBodyJson(req, 32768);
+        return sendJson(res, 200, memory.change(body.id, body));
+      }
+      if (method === 'POST' && pathname === '/api/shortcut') {
+        const body = await readBodyJson(req, 320000);
+        const source = req.headers['x-router-action'] === 'shortcut' ? 'shortcut' : 'dashboard-memory';
+        return sendJson(res, 200, await memory.send(body, abortController.signal, source));
+      }
+
+      if (method === 'POST' && pathname === '/api/claude/heartbeat') {
+        lastHeartbeat = Date.now();
+        return sendJson(res, 200, { ok: true });
+      }
+      if (pathname === '/api/claude' && (method === 'GET' || method === 'POST')) {
+        const repair = method === 'POST';
+        if (repair && req.headers['x-router-action'] !== 'repair') {
+          return sendJson(res, 400, { error: 'Thiếu xác nhận kết nối.' });
+        }
+        if (repair || Date.now() >= refreshModelsAt) {
+          codexModels = listCodexModels();
+          refreshModelsAt = Date.now() + 60000;
+        }
+        return sendJson(res, 200, {
+          profiles: scanClaude({ repair }),
+          live: Date.now() - lastHeartbeat < 16000,
+          shortcut: Date.now() - memory.lastShortcut < 10000 ? (memory.registered ? 'ready' : 'inactive') : 'offline',
+          shortcutPhase: Date.now() - memory.lastShortcut < 10000 ? memory.shortcutPhase || '' : '',
+          next: router.previewRoute(),
+          codexModels,
+        });
+      }
+      if (method === 'POST' && pathname === '/api/direct') {
+        const { prompt } = await readBodyJson(req);
+        if (typeof prompt !== 'string' || !prompt.trim()) return sendJson(res, 400, { error: 'Nhập yêu cầu.' });
+        const result = await router.execute({
+          messages: [{ role: 'user', content: prompt.trim() }], maxTokens: 8192, signal: abortController.signal,
+        }, { source: 'dashboard-direct', label: 'Gửi qua router', externalOnly: true });
+        return sendJson(res, 200, { text: result.text, model: result.model, provider: result.provider.name });
       }
 
       // --- Full Dashboard Snapshot ---
@@ -193,6 +279,10 @@ export function createRouterServer({ configPath } = {}) {
         return sendJson(res, 200, { ok: true, opened, url });
       }
 
+      if (method === 'POST' && pathname === '/api/minimize') {
+        return sendJson(res, 200, { ok: minimizeMiniDashboardWindow() });
+      }
+
       // --- Toggle Always-On-Top for Mini Widget ---
       if (method === 'POST' && pathname === '/api/pin-window') {
         const body = await readBodyJson(req).catch(() => ({}));
@@ -230,7 +320,7 @@ export function createRouterServer({ configPath } = {}) {
             source: 'dashboard-parallel',
             allowClaudeMainSignal: false,
           });
-          return sendJson(res, 200, { ok: true, results });
+          return sendJson(res, 200, { ok: true, results: results.map(publicResult) });
         }
         const result = await router.execute(
           {
@@ -246,7 +336,7 @@ export function createRouterServer({ configPath } = {}) {
             allowClaudeMainSignal: true,
           }
         );
-        return sendJson(res, 200, { ok: true, result });
+        return sendJson(res, 200, { ok: true, result: publicResult(result) });
       }
 
       // --- Read saved full output (Economy mode) ---
@@ -268,6 +358,7 @@ export function createRouterServer({ configPath } = {}) {
           router,
           configStore,
           state,
+          memory,
         });
         return sendJson(res, 200, result);
       }
@@ -312,7 +403,11 @@ export function createRouterServer({ configPath } = {}) {
 
       sendJson(res, 404, { error: 'Not found' });
     } catch (err) {
-      if (!res.headersSent) {
+      if (!res.headersSent && messagesApi) {
+        sendJson(res, err.status && err.status >= 400 ? err.status : 500, {
+          type: 'error', error: { type: 'api_error', message: err.message || 'Gateway error' },
+        });
+      } else if (!res.headersSent) {
         sendJson(res, err.status && err.status >= 400 ? err.status : 500, {
           error: err.message || 'Internal Server Error',
         });
@@ -322,7 +417,7 @@ export function createRouterServer({ configPath } = {}) {
     }
   });
 
-  return { server, configStore, state, router };
+  return { server, configStore, state, router, memory };
 }
 
 // Run standalone if executed directly

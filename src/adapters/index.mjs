@@ -31,5 +31,9 @@ export async function invokeAdapter({ provider, apiKey, request, onDelta }) {
       retryable: true,
     });
   }
-  return fn({ provider, apiKey, request, onDelta });
+  const result = await fn({ provider, apiKey, request, onDelta });
+  if (!result.text?.trim() && !result.toolCalls?.length) {
+    throw new ProviderError('Provider không trả về nội dung.', { category: 'transient', retryable: true });
+  }
+  return result;
 }

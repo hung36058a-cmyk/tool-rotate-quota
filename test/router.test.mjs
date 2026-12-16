@@ -372,7 +372,7 @@ test('End-to-end AI Quota Router: failover, cooldown, live switch, parallel, eco
   }).then((r) => r.json());
   assert.match(rMain.content[0].text, /\[USE_CLAUDE_MAIN\]/);
 
-  // And for Anthropic Proxy (/v1/messages), claude_main routes to the isMainFallback provider!
+  // The Anthropic gateway stays external-only even while MCP is set to claude_main.
   const proxyMain = await fetch(`${routerBase}/v1/messages`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
@@ -383,7 +383,9 @@ test('End-to-end AI Quota Router: failover, cooldown, live switch, parallel, eco
     }),
   }).then((r) => r.json());
   assert.equal(proxyMain.type, 'message');
-  assert.match(proxyMain.content[0].text, /Fallback từ Claude Main API/);
+  assert.doesNotMatch(proxyMain.content[0].text, /Fallback từ Claude Main API/);
+  assert.match(proxyMain.content[0].text, /Xin chào từ OpenAI/);
+  assert.equal(state.history[0].activeProviderId, 'prov-openai');
 
   // 6. Anthropic /v1/messages Proxy Streaming + Tool Use + Thinking Block Stripping (Auto mode -> OpenAI Tier 1!)
   configStore.updateRouting({ mode: 'auto' });
@@ -458,7 +460,9 @@ test('End-to-end AI Quota Router: failover, cooldown, live switch, parallel, eco
   mcpChild.stdin.write(JSON.stringify({ jsonrpc: '2.0', id: 3, method: 'tools/call', params: { name: 'router_status', arguments: {} } }) + '\n');
 
   await waitForCount(3);
+  const bridge = await fetch(routerBase + '/api/claude').then(r => r.json());
   mcpChild.kill();
+  assert.equal(bridge.live, true);
 
   assert.equal(rpcResponses[0].id, 1);
   assert.equal(rpcResponses[0].result.protocolVersion, '2025-03-26');
@@ -506,4 +510,251 @@ test('End-to-end AI Quota Router: failover, cooldown, live switch, parallel, eco
   // Ensure raw secrets are NEVER leaked in sanitized state
   assert.ok(!JSON.stringify(snap).includes('sk-good-02'));
   assert.ok(!JSON.stringify(snap).includes('anth-main-1'));
+});
+
+test('Scan, repair and re-scan Desktop safely without touching other MCP servers', async t => {
+  const { scanClaude } = await import('../src/setup-claude.mjs');
+  const root = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-scan-'));
+  t.after(() => fs.rmSync(root, { recursive: true, force: true }));
+  const env = { APPDATA: root, LOCALAPPDATA: root };
+  const file = path.join(root, 'Claude', 'claude_desktop_config.json');
+  assert.equal(scanClaude({ env })[0].status, 'missing');
+  assert.equal(fs.existsSync(file), false);
+  fs.mkdirSync(path.dirname(file));
+  const initial = { mcpServers: { other: { command: 'other' }, 'ai-quota-router': { command: 'wrong' } }, setting: 123 };
+  fs.writeFileSync(file, JSON.stringify(initial));
+  assert.equal(scanClaude({ env })[0].status, 'mismatch');
+  assert.equal(scanClaude({ repair: true, env })[0].status, 'repaired');
+  assert.equal(scanClaude({ repair: true, env })[0].status, 'configured');
+  const parsed = JSON.parse(fs.readFileSync(file, 'utf8'));
+  assert.deepEqual(parsed.mcpServers.other, initial.mcpServers.other);
+  assert.equal(parsed.setting, 123);
+  assert.equal(fs.readdirSync(path.dirname(file)).length, 2);
+  fs.writeFileSync(file, '{broken');
+  assert.equal(scanClaude({ repair: true, env })[0].status, 'invalid');
+  assert.equal(fs.readFileSync(file, 'utf8'), '{broken');
+});
+
+test('External-only direct send and MCP fail closed, model preview does not rotate keys', async t => {
+  const upstream = await startMockUpstream();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-direct-'));
+  const configPath = path.join(dir, 'config.json');
+  const base = 'http://127.0.0.1:' + upstream.server.address().port;
+  fs.writeFileSync(configPath, JSON.stringify({
+    routing: { mode: 'manual', pinnedProviderId: 'outside', pinnedModel: 'specific' },
+    providers: [
+      { id: 'outside', type: 'openai-compat', name: 'Outside', baseUrl: base + '/openai/v1', model: 'base',
+        apiKeys: [{ key: 'secret-never-exposed' }, { key: 'second' }] },
+      { id: 'main', type: 'anthropic-api', name: 'Main', isMainFallback: true, baseUrl: base + '/anthropic',
+        apiKeys: [{ key: 'main-key' }] },
+    ],
+  }));
+  const { server, configStore, state, router } = createRouterServer({ configPath });
+  t.after(() => {
+    server.close();
+    upstream.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port;
+  const post = (route, body = {}) => fetch(url + route, { method: 'POST', body: JSON.stringify(body) });
+  const scan = () => fetch(url + '/api/claude').then(res => res.json());
+  assert.equal((await scan()).live, false);
+  assert.equal((await post('/api/claude')).status, 400);
+  assert.equal((await fetch(url + '/api/claude', { headers: { origin: 'https://elsewhere.example' } })).status, 403);
+  await post('/api/claude/heartbeat');
+  assert.equal((await scan()).live, true);
+  assert.equal(router.previewRoute().model, 'specific');
+  assert.equal(state.rrCursors.size, 0);
+  const good = await post('/api/direct', { prompt: 'hello' }).then(res => res.json());
+  assert.equal(good.provider, 'Outside', JSON.stringify(good));
+  assert.ok(!JSON.stringify(good).includes('secret-never-exposed'));
+  assert.equal(state.history[0].status, 'completed');
+  assert.equal(state.history[0].activeModel, good.model);
+  assert.equal(upstream.hits[0].body.model, 'specific');
+  assert.equal(state.stats.totalInputTokens, state.history[0].usage.inputTokens);
+  configStore.upsertProvider({ id: 'outside', apiKeys: [{ key: 'key-429' }] });
+  const bad = await post('/api/mcp/call', { name: 'router_think', arguments: { prompt: 'fail' } }).then(res => res.json());
+  assert.equal(bad.isError, true);
+  assert.doesNotMatch(bad.content[0].text, /USE_CLAUDE_MAIN/);
+  assert.equal(state.history[0].status, 'failed');
+  assert.equal(router.previewRoute(), null);
+  configStore.updateRouting({ blockMainFallback: false });
+  assert.equal((await post('/api/direct', { prompt: 'no main' })).status, 503);
+  assert.equal(upstream.hits.length, 2);
+  assert.equal(state.stats.mainFallbackHandled, 0);
+});
+
+test('Codex uses reported usage, ignoring cached token duplicates and non-JSON output', async () => {
+  const { codexMetrics } = await import('../src/adapters/codex-cli.mjs');
+  const event = { type: 'turn.completed', usage: { input_tokens: 100, cached_input_tokens: 30, output_tokens: 5 } };
+  assert.deepEqual(codexMetrics('log\n' + JSON.stringify(event), 'model: test-model\n'), {
+    model: 'test-model', usage: { inputTokens: 100, outputTokens: 5 },
+  });
+  assert.equal(codexMetrics('no metrics', '').usage, undefined);
+});
+test('Locked provider and model survive explicit MCP overrides and failed calls', async t => {
+  const upstream = await startMockUpstream();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'quota-lock-'));
+  const configPath = path.join(dir, 'config.json');
+  const baseUrl = 'http://127.0.0.1:' + upstream.server.address().port + '/openai/v1';
+  fs.writeFileSync(configPath, JSON.stringify({
+    routing: { mode: 'manual', pinnedProviderId: 'locked', pinnedModel: 'selected', fallbackOnPinnedError: false, blockMainFallback: false },
+    providers: ['other', 'locked'].map(id => ({ id, name: id, type: 'openai-compat', baseUrl, apiKeys: [{ key: id }] })),
+  }));
+  const { server, router, configStore, state } = createRouterServer({ configPath });
+  t.after(() => {
+    server.close();
+    upstream.server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const call = async (name, args) => fetch('http://127.0.0.1:' + server.address().port + '/api/mcp/call', {
+    method: 'POST', body: JSON.stringify({ name, arguments: args }),
+  }).then(r => r.json());
+  assert.equal((await call('router_switch', { mode: 'claude_main' })).isError, true);
+  const args = { prompt: '[QR-1234ABCD] mock', model: 'wrong', provider_id: 'other' };
+  await call('router_think', args);
+  assert.equal(upstream.hits[0].body.model, 'selected');
+  assert.equal(state.history[0].activeProviderId, 'locked');
+  assert.equal(state.history[0].promptPreview, args.prompt);
+  configStore.upsertProvider({ id: 'locked', enabled: false });
+  assert.equal(router.previewRoute(), null);
+  assert.equal((await call('router_think', args)).isError, true);
+  assert.equal(state.history[0].status, 'failed');
+  assert.equal(upstream.hits.length, 1);
+});
+
+test('Ctrl+Enter uses external priority, pinning and thread memory across restarts', async t => {
+  const upstream = await startMockUpstream();
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-handoff-'));
+  const configPath = path.join(dir, 'config.json');
+  const baseUrl = 'http://127.0.0.1:' + upstream.server.address().port + '/openai/v1';
+  fs.writeFileSync(configPath, JSON.stringify({
+    routing: { mode: 'auto', blockMainFallback: false },
+    providers: ['main', 'down', 'one', 'two'].map(id => ({
+      id, name: id, isMainFallback: id === 'main', type: 'openai-compat', baseUrl, model: id,
+      apiKeys: [{ key: id === 'down' ? 'key-429' : id }],
+    })),
+  }));
+  const { server, state, configStore, memory } = createRouterServer({ configPath });
+  const files = [];
+  t.after(() => {
+    server.close();
+    upstream.server.close();
+    for (const f of files) fs.rmSync(f, { force: true });
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  const save = state.saveOutput.bind(state);
+  state.saveOutput = data => {
+    const entry = save(data);
+    files.push(entry.filePath);
+    return entry;
+  };
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const url = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const send = (route, body, method = 'POST') => fetch(url + route, {
+    method, headers: { 'Content-Type': 'application/json', 'X-Router-Action': 'shortcut' },
+    body: JSON.stringify(body),
+  });
+  assert.equal((await send('shortcut/status', { registered: true })).status, 200);
+  assert.equal((await (await fetch(url + 'claude')).json()).shortcut, 'ready');
+  for (const phase of ['reading', 'review', 'sending', 'copy', 'unexpected']) {
+    await send('shortcut/status', { registered: false, phase });
+    const status = await (await fetch(url + 'claude')).json();
+    assert.equal(status.shortcut, 'inactive');
+    assert.equal(status.shortcutPhase, phase === 'unexpected' ? '' : phase);
+  }
+  memory.lastShortcut = Date.now() - 11000;
+  assert.equal((await (await fetch(url + 'claude')).json()).shortcut, 'offline');
+  const plan = await (await fetch(url + 'memory')).json();
+  assert.deepEqual(plan.sources, ['down', 'one', 'two']);
+  const a = await (await send('shortcut', { prompt: 'Kênh A', context: 'Nội dung gần đây' })).json();
+  assert.equal(a.provider, 'one');
+  assert.ok(a.draft.includes('[QR:' + a.id + ']'));
+  assert.equal(state.history[0].source, 'shortcut');
+  assert.equal(state.history[0].attempts.filter(x => x.status === 'trying').length, 2);
+  assert.match(JSON.stringify(upstream.hits.at(-1).body), /Nội dung gần đây/);
+  assert.ok((await (await fetch(url + 'outputs/' + a.outputId)).json()).text.length);
+  await send('memory', { id: a.id, title: 'Kênh A', notes: 'Dùng phồn thể. password: DEMO_ONLY' });
+  await send('providers/reorder', { orderedIds: ['two', 'main', 'one', 'down'] }, 'PUT');
+  const b = await (await send('shortcut', { prompt: 'Kênh B' })).json();
+  assert.equal(b.provider, 'two');
+  assert.notEqual(a.id, b.id);
+  assert.doesNotMatch(JSON.stringify(upstream.hits.at(-1).body), /phồn thể|Kênh A/);
+  const next = await (await send('shortcut', { id: a.id, prompt: 'Tiếp tục', context: a.draft })).json();
+  assert.equal(next.provider, 'two');
+  const trace = JSON.stringify(upstream.hits.at(-1).body);
+  assert.match(trace, /phồn thể/);
+  assert.match(trace, /Kênh A/);
+  assert.doesNotMatch(trace, /DEMO_ONLY|Kênh B/);
+  const reopened = createRouterServer({ configPath });
+  assert.equal(reopened.memory.read(a.id).turns.length, 2);
+  assert.equal(reopened.memory.list().length, 2);
+  assert.equal((await send('shortcut', { id: a.id, prompt: 'wrong', context: b.draft })).status, 409);
+  assert.equal((await send('shortcut', { id: '../bad', prompt: 'bad' })).status, 400);
+  configStore.updateRouting({ mode: 'manual', pinnedProviderId: 'one', pinnedModel: 'chosen', fallbackOnPinnedError: false });
+  const manual = await (await send('shortcut', { id: a.id, prompt: 'Test pin' })).json();
+  assert.equal(manual.provider, 'one');
+  assert.equal(manual.model, 'chosen');
+  configStore.upsertProvider({ id: 'one', enabled: false });
+  const count = upstream.hits.length;
+  assert.equal((await send('shortcut', { id: a.id, prompt: 'must fail' })).status, 503);
+  assert.equal(upstream.hits.length, count);
+  assert.equal(memory.read(a.id).turns.length, 3);
+  assert.equal(state.stats.mainFallbackHandled, 0);
+  assert.equal((await send('memory', { id: a.id, remove: true })).status, 200);
+  assert.equal((await fetch(url + 'memory?id=' + a.id)).status, 404);
+  assert.equal(memory.list().length, 1);
+});
+
+test('Concise handoff and retrieval of related turns only', async () => {
+  const { relevantTurns, splitAnswer } = await import('../src/chat-memory.mjs');
+  const turns = ['học bổng', 'unrelated', 'bài gần nhất', 'tiếp'].map(ask => ({ ask, summary: 'xyz' }));
+  assert.deepEqual(relevantTurns(turns, 'Học bổng'), [turns[0], turns[2], turns[3]]);
+  assert.deepEqual(splitAnswer('全篇\n[[QR_MEMORY]]\nChốt A'), { answer: '全篇', summary: 'Chốt A' });
+  assert.ok(splitAnswer('a'.repeat(9000)).summary.length <= 640);
+  assert.deepEqual(splitAnswer('[[QR_MEMORY]]\nHoa Sen'), { answer: 'Hoa Sen', summary: 'Hoa Sen' });
+  assert.equal(splitAnswer('[[QR_MEMORY]]').answer, '');
+  assert.doesNotMatch(splitAnswer('API_KEY=hidden_key').summary, /hidden_key/);
+});
+
+test('Claude context import stays separate from editable notes and follows only its thread', async t => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'qr-import-'));
+  const configPath = path.join(dir, 'config.json');
+  fs.writeFileSync(configPath, '{"providers":[]}');
+  const { server, memory, state } = createRouterServer({ configPath });
+  t.after(() => {
+    server.close();
+    fs.rmSync(dir, { recursive: true, force: true });
+  });
+  await new Promise(resolve => server.listen(0, '127.0.0.1', resolve));
+  const root = 'http://127.0.0.1:' + server.address().port + '/api/';
+  const call = args => fetch(root + 'mcp/call', {
+    method: 'POST', body: JSON.stringify({ name: 'router_sync_context', arguments: args }),
+  }).then(r => r.json());
+  const tools = await fetch(root + 'mcp/tools').then(r => r.json());
+  assert.ok(tools.tools.some(t => t.name === 'router_sync_context'));
+  const created = await call({ context_summary: 'Mục tiêu A', title: 'A' });
+  const id = created.content[0].text.match(/\[QR:([a-f0-9]{16})\]/)[1];
+  memory.change(id, { notes: 'Tiếng Việt' });
+  await call({ thread_id: id, context_summary: 'Trạng thái B' });
+  assert.equal(memory.list().length, 1);
+  assert.equal(memory.read(id).notes, 'Tiếng Việt');
+  assert.equal(memory.read(id).claudeContext, 'Trạng thái B');
+  assert.equal((await call({ thread_id: 'not-an-id', context_summary: 'oops' })).isError, true);
+  assert.equal(state.stats.totalRequests, 0);
+  let request;
+  memory.router.execute = async r => {
+    request = r;
+    return { provider: { name: 'mock' }, keyEntry: {}, model: 'm', text: 'answer\n[[QR_MEMORY]]\nnote' };
+  };
+  state.saveOutput = e => ({ ...e, id: 'out-test' });
+  const result = await memory.send({ id, prompt: 'Hãy làm tiếp.' });
+  assert.match(request.system, /Trạng thái B/);
+  assert.match(request.system, /Tiếng Việt/);
+  assert.ok(result.draft.includes('note'));
+  assert.ok(!result.draft.includes('answer'));
+  await memory.send({ prompt: 'Khác' });
+  assert.doesNotMatch(request.system, /Trạng thái B|Tiếng Việt/);
 });

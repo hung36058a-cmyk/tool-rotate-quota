@@ -2,109 +2,79 @@ import fs from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 
-const __dirname = path.dirname(fileURLToPath(import.meta.url));
-const mcpScriptPath = path.resolve(__dirname, 'mcp-stdio.mjs');
+const script = fileURLToPath(new URL('./mcp-stdio.mjs', import.meta.url));
+const key = 'ai-quota-router';
 
-const appData = process.env.APPDATA;
-const localAppData = process.env.LOCALAPPDATA;
-
-if (!appData) {
-  console.error('Không tìm thấy biến môi trường APPDATA (chỉ hỗ trợ Windows).');
-  process.exit(1);
-}
-
-const mcpEntry = {
-  command: process.execPath,
-  args: [mcpScriptPath],
-};
-
-function findClaudeConfigTargets() {
-  const targets = [];
-
-  // 1. Standard Installer (NSIS / Squirrel) path
-  const standardDir = path.join(appData, 'Claude');
-  targets.push({
-    label: 'Claude Desktop (Bản chuẩn)',
-    dir: standardDir,
-    configPath: path.join(standardDir, 'claude_desktop_config.json'),
-  });
-
-  // 2. Claude Desktop v19+ Local\Claude-Data\claude_* path
-  if (localAppData) {
-    const claudeDataDir = path.join(localAppData, 'Claude-Data');
-    if (fs.existsSync(claudeDataDir)) {
-      for (const entry of fs.readdirSync(claudeDataDir)) {
-        if (entry.toLowerCase().startsWith('claude')) {
-          const dir = path.join(claudeDataDir, entry);
-          if (fs.statSync(dir).isDirectory()) {
-            targets.push({
-              label: `Claude Desktop (Claude-Data: ${entry})`,
-              dir,
-              configPath: path.join(dir, 'claude_desktop_config.json'),
-            });
-          }
-        }
-      }
-    }
-
-    // 3. Legacy Microsoft Store (MSIX) sandboxed path
-    const packagesDir = path.join(localAppData, 'Packages');
-    if (fs.existsSync(packagesDir)) {
-      for (const entry of fs.readdirSync(packagesDir)) {
-        if (entry.toLowerCase().startsWith('claude_')) {
-          const msixDir = path.join(packagesDir, entry, 'LocalCache', 'Roaming', 'Claude');
-          targets.push({
-            label: `Claude Desktop (MSIX LocalCache: ${entry})`,
-            dir: msixDir,
-            configPath: path.join(msixDir, 'claude_desktop_config.json'),
-          });
-        }
-      }
-    }
-  }
-
-  return targets;
-}
-
-function patchConfigFile(target) {
-  fs.mkdirSync(target.dir, { recursive: true });
-  let existing = {};
-
-  if (fs.existsSync(target.configPath)) {
-    const raw = fs.readFileSync(target.configPath, 'utf8').trim();
-    if (raw) {
-      existing = JSON.parse(raw);
-    }
-    const backupPath = `${target.configPath}.bak.${Date.now()}`;
-    fs.copyFileSync(target.configPath, backupPath);
-    console.log(`  • Sao lưu bản cũ: ${backupPath}`);
-  }
-
-  if (!existing.mcpServers || typeof existing.mcpServers !== 'object') {
-    existing.mcpServers = {};
-  }
-  existing.mcpServers['ai-quota-router'] = mcpEntry;
-
-  fs.writeFileSync(target.configPath, JSON.stringify(existing, null, 2), 'utf8');
-  console.log(`  ✓ Đã cài thành công vào: ${target.configPath}`);
-}
-
-console.log('====================================================');
-console.log('  Cài đặt MCP AI Quota Router cho Claude Desktop');
-console.log('====================================================');
-console.log(`MCP Server: ${mcpScriptPath}\n`);
-
-const targets = findClaudeConfigTargets();
-let okCount = 0;
-for (const target of targets) {
-  console.log(`-> ${target.label}`);
+function sameFile(a, b) {
   try {
-    patchConfigFile(target);
-    okCount += 1;
-  } catch (err) {
-    console.error(`  ✕ Lỗi: ${err.message}`);
-  }
+    return path.isAbsolute(a) && fs.realpathSync(a) === fs.realpathSync(b);
+  } catch { return false; }
 }
 
-console.log(`\nHoàn tất cài đặt cho ${okCount}/${targets.length} bản Claude Desktop!`);
-console.log('Hãy thoát hẳn Claude Desktop (chuột phải icon góc phải Taskbar -> Quit) rồi mở lại.');
+// Only inspect known Desktop locations. Never accept a path or executable from the browser.
+export function scanClaude({ repair = false, env = process.env } = {}) {
+  const profiles = [];
+  const targets = [];
+  const { APPDATA, LOCALAPPDATA } = env;
+  if (APPDATA) targets.push(['Claude Desktop', path.join(APPDATA, 'Claude')]);
+  if (LOCALAPPDATA) {
+    for (const folder of ['Claude-Data', 'Packages']) {
+      const root = path.join(LOCALAPPDATA, folder);
+      try {
+        for (const entry of fs.readdirSync(root, { withFileTypes: true })) {
+          if (!entry.isDirectory() || !/^claude[_-]/i.test(entry.name)) continue;
+          const dir = path.join(root, entry.name);
+          if (folder === 'Packages') {
+            targets.push(['Microsoft Store', path.join(dir, 'LocalCache', 'Roaming', 'Claude')]);
+          } else targets.push(['Claude-Data', dir]);
+        }
+      } catch (err) {
+        if (err.code !== 'ENOENT') profiles.push({ label: folder, status: 'unreadable' });
+      }
+    }
+  }
+  const installed = targets.filter(([, dir]) => fs.existsSync(dir));
+  if (!installed.length && APPDATA) installed.push(targets[0]);
+  for (const [label, dir] of installed) {
+    const file = path.join(dir, 'claude_desktop_config.json');
+    const item = { label, status: 'missing' };
+    profiles.push(item);
+    try {
+      const exists = fs.existsSync(file);
+      const cfg = exists ? JSON.parse(fs.readFileSync(file, 'utf8').replace(/^\uFEFF/, '')) : {};
+      if (!isObject(cfg) || (cfg.mcpServers !== undefined && !isObject(cfg.mcpServers))) {
+        throw new SyntaxError();
+      }
+      const old = cfg.mcpServers?.[key];
+      if (old && sameFile(old.command, process.execPath) && Array.isArray(old.args)
+          && old.args.length === 1 && sameFile(old.args[0], script) && old.disabled !== true) {
+        item.status = 'configured';
+        continue;
+      }
+      if (old) item.status = 'mismatch';
+      if (!repair) continue;
+      fs.mkdirSync(dir, { recursive: true });
+      cfg.mcpServers ??= {};
+      cfg.mcpServers[key] = { command: process.execPath, args: [script] };
+      if (exists) fs.copyFileSync(file, file + '.bak.' + Date.now(), fs.constants.COPYFILE_EXCL);
+      const tmp = file + '.' + process.pid + '.tmp';
+      fs.writeFileSync(tmp, JSON.stringify(cfg, null, 2), { flag: 'wx' });
+      fs.renameSync(tmp, file);
+      item.status = 'repaired';
+    } catch (err) {
+      item.status = err instanceof SyntaxError ? 'invalid' : 'unreadable';
+    }
+  }
+  return profiles;
+}
+
+function isObject(v) {
+  return v !== null && typeof v === 'object' && !Array.isArray(v);
+}
+
+if (process.argv[1] && sameFile(process.argv[1], fileURLToPath(import.meta.url))) {
+  const profiles = scanClaude({ repair: true });
+  console.table(profiles);
+  if (profiles.some(p => p.status === 'repaired')) console.log('Hãy thoát hẳn rồi mở lại Claude Desktop để kết nối.');
+  if (!profiles.some(p => ['configured', 'repaired'].includes(p.status))) process.exitCode = 1;
+}

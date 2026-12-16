@@ -78,12 +78,15 @@ export class QuotaRouter {
     this.state = state;
   }
 
-  buildCandidates({ preferredProviderId = '', allowToolsOnly = false, includeCoolingFallback = false } = {}) {
+  buildCandidates({ preferredProviderId = '', allowToolsOnly = false, includeCoolingFallback = false, preview = false, externalOnly = false } = {}) {
     const cfg = this.configStore.get();
     const { routing, providers } = cfg;
+    const locked = routing.mode === 'manual' && !routing.fallbackOnPinnedError;
 
     const enabledProviders = providers.filter((p) => {
       if (!p.enabled) return false;
+      if (locked && p.id !== routing.pinnedProviderId) return false;
+      if (p.isMainFallback && (externalOnly || (routing.blockMainFallback && routing.mode !== 'claude_main'))) return false;
       if (allowToolsOnly && isCliProvider(p.type)) return false;
       if (isCliProvider(p.type)) return true;
       return p.apiKeys.some((k) => k.enabled && k.key && k.key.trim().length > 0);
@@ -123,7 +126,23 @@ export class QuotaRouter {
 
     for (const provider of orderedProviders) {
       if (isCliProvider(provider.type)) {
-        const keyEntry = { id: 'cli', label: 'CLI Account', key: '' };
+        const seats = (provider.seats || []).filter((s) => s.enabled);
+        if (seats.length > 0) {
+          let rotatedSeats = seats;
+          if (!preview && seats.length > 1) {
+            rotatedSeats = this.state.selectRotation(provider, seats);
+          }
+          for (const seat of rotatedSeats) {
+            const keyEntry = { id: seat.id, label: seat.label, key: '', cliHome: seat.cliHome };
+            if (this.state.isInCooldown(provider.id, seat.id)) {
+              coolingCandidates.push({ provider, keyEntry });
+            } else {
+              readyCandidates.push({ provider, keyEntry });
+            }
+          }
+          continue;
+        }
+        const keyEntry = { id: 'cli', label: 'CLI Account', key: '', cliHome: provider.cliHome || '' };
         if (this.state.isInCooldown(provider.id, 'cli')) {
           coolingCandidates.push({ provider, keyEntry });
         } else {
@@ -136,9 +155,8 @@ export class QuotaRouter {
       if (validKeys.length === 0) continue;
 
       let rotatedKeys = validKeys;
-      if (provider.keyStrategy === 'round-robin' && validKeys.length > 1) {
-        const startIdx = this.state.nextCursor(provider.id, validKeys.length);
-        rotatedKeys = [...validKeys.slice(startIdx), ...validKeys.slice(0, startIdx)];
+      if (!preview && provider.keyStrategy === 'round-robin' && validKeys.length > 1) {
+        rotatedKeys = this.state.selectRotation(provider, validKeys);
       }
 
       for (const keyEntry of rotatedKeys) {
@@ -166,6 +184,18 @@ export class QuotaRouter {
     return readyCandidates;
   }
 
+  previewRoute() {
+    const { routing } = this.configStore.get();
+    if (routing.mode === 'claude_main') return { name: 'Claude Desktop chính', model: '' };
+    const provider = this.buildCandidates({ preview: true })[0]?.provider;
+    if (!provider) return null;
+    const pin = routing.mode === 'manual' ? routing.pinnedProviderId : '';
+    const model = resolveModelForProvider(provider, routing.tierMode, pin, routing.pinnedModel);
+    const dynamic = routing.tierMode === 'auto' && !(pin === provider.id && routing.pinnedModel)
+      && new Set(Object.values(provider.models).filter(Boolean)).size > 1;
+    return { id: provider.id, name: provider.name, model: dynamic ? 'Theo độ khó' : model };
+  }
+
   getCooldownSeconds(err) {
     const defaults = this.configStore.get().routing.defaultCooldownSec;
     if (err.retryAfterSec && err.retryAfterSec > 0) {
@@ -183,10 +213,13 @@ export class QuotaRouter {
       preferredModel = '',
       complexity = '',
       allowClaudeMainSignal = false,
+      externalOnly = false,
       onDelta = null,
     } = options;
 
     const cfg = this.configStore.get();
+    const locked = cfg.routing.mode === 'manual' && !cfg.routing.fallbackOnPinnedError;
+    const canFallback = allowClaudeMainSignal && !externalOnly && !cfg.routing.blockMainFallback && !locked;
     const resolvedTier =
       cfg.routing.tierMode && cfg.routing.tierMode !== 'auto'
         ? cfg.routing.tierMode
@@ -194,7 +227,7 @@ export class QuotaRouter {
 
     const reqRecord = this.state.startRequest({ source, label, promptPreview });
 
-    if (allowClaudeMainSignal && !preferredProviderId && cfg.routing.mode === 'claude_main') {
+    if (!externalOnly && allowClaudeMainSignal && !preferredProviderId && cfg.routing.mode === 'claude_main') {
       this.state.finishRequest(reqRecord.id, {
         status: 'claude_main',
         activeProviderName: 'Claude Desktop (Acc chính)',
@@ -209,14 +242,18 @@ export class QuotaRouter {
       };
     }
 
+    const handoff = source === 'proxy-anthropic' && cfg.routing.quotaMode === 'hybrid'
+      ? ' Hybrid: mở Quota Router → Chuyển ngữ cảnh để tiếp tục trên claude.ai. Chưa gửi sang Pro.'
+      : '';
     const hasTools = Array.isArray(request.tools) && request.tools.length > 0;
     let candidates = this.buildCandidates({
       preferredProviderId,
+      externalOnly,
       allowToolsOnly: hasTools,
       includeCoolingFallback: false,
     });
 
-    if (candidates.length === 0 && !allowClaudeMainSignal) {
+    if (candidates.length === 0 && !allowClaudeMainSignal && !externalOnly) {
       candidates = this.buildCandidates({
         preferredProviderId,
         allowToolsOnly: hasTools,
@@ -225,9 +262,10 @@ export class QuotaRouter {
     }
 
     if (candidates.length === 0) {
-      const reason =
-        'Chưa có API key/CLI ngoài nào sẵn sàng (hoặc tất cả đang cooldown). Tự động chuyển về tài khoản Claude chính dự phòng.';
-      if (allowClaudeMainSignal) {
+      const reason = (externalOnly && hasTools
+        ? 'Gateway đã dừng. Không có API ngoài sẵn sàng hỗ trợ gọi công cụ. Kiểm tra key, quota và thời gian chờ. Không chuyển sang Claude chính.'
+        : 'Không có provider phù hợp đang sẵn sàng. Kiểm tra key, CLI và thời gian chờ.') + handoff;
+      if (canFallback) {
         this.state.finishRequest(reqRecord.id, {
           status: 'claude_main',
           activeProviderName: 'Claude Desktop (Dự phòng cuối)',
@@ -249,9 +287,16 @@ export class QuotaRouter {
         resolvedTier,
         cfg.routing.mode === 'manual' ? cfg.routing.pinnedProviderId : preferredProviderId,
         cfg.routing.mode === 'manual' ? cfg.routing.pinnedModel : '',
-        preferredModel
+        locked || (preferredProviderId && provider.id !== preferredProviderId) ? '' : preferredModel
       );
-      const effectiveProvider = chosenModel ? { ...provider, model: chosenModel } : provider;
+      const effectiveProvider = {
+        ...provider,
+        ...(chosenModel ? { model: chosenModel } : {}),
+        ...(keyEntry.cliHome ? { cliHome: keyEntry.cliHome } : {}),
+      };
+
+      // Anti-ban throttle (jitter + min gap + RPM cap) before the adapter call.
+      await this.state.enforceAntiBan(provider.id, keyEntry.id, provider.antiBan);
 
       const attemptStart = Date.now();
       this.state.recordAttempt(reqRecord.id, {
@@ -284,7 +329,7 @@ export class QuotaRouter {
         });
 
         const latencyMs = Date.now() - attemptStart;
-        this.state.markSuccess(effectiveProvider, keyEntry, latencyMs, result.usage);
+        this.state.markSuccess({ ...effectiveProvider, model: result.model || chosenModel }, keyEntry, latencyMs, result.usage);
         this.state.recordAttempt(reqRecord.id, {
           providerId: provider.id,
           providerName: provider.name,
@@ -354,7 +399,7 @@ export class QuotaRouter {
       .map((f) => `${f.providerName}/${f.keyLabel} (${f.category})`)
       .join(' -> ')}`;
 
-    if (allowClaudeMainSignal) {
+    if (canFallback) {
       this.state.finishRequest(reqRecord.id, {
         status: 'claude_main',
         activeProviderName: 'Claude Desktop (Dự phòng cuối)',
@@ -371,8 +416,8 @@ export class QuotaRouter {
       };
     }
 
-    this.state.finishRequest(reqRecord.id, { status: 'failed', error: summaryErr });
-    throw new ProviderError(summaryErr, { category: 'quota_exhausted', status: 503, retryable: false });
+    this.state.finishRequest(reqRecord.id, { status: 'failed', error: summaryErr + handoff });
+    throw new ProviderError(summaryErr + handoff, { category: 'quota_exhausted', status: 503, retryable: false });
   }
 
   async executeParallel(tasks, options = {}) {

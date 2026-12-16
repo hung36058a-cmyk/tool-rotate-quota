@@ -129,6 +129,7 @@ export function callDeepSeekHarness({ provider, request, onDelta }) {
         stopReason: 'end_turn',
         model: provider.model || 'deepseek-harness',
         usage: {
+          estimated: true,
           inputTokens: Math.ceil(promptText.length / 4),
           outputTokens: Math.ceil(cleanText.length / 4),
         },

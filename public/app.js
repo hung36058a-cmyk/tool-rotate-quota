@@ -1,12 +1,5 @@
 const CLI_TYPES = new Set(['gemini-cli', 'codex-cli', 'agy-cli', 'deepseek-harness']);
 
-const TIER_LABELS = {
-  auto: 'Tự chọn',
-  fast: 'Nhẹ',
-  balanced: 'Vừa',
-  heavy: 'Nặng',
-};
-
 const PRESETS = {
   'anthropic-multi': {
     name: 'Claude API ngoài (Haiku · Sonnet · Opus)',
@@ -63,6 +56,17 @@ const PRESETS = {
     },
     isMainFallback: false,
   },
+  'chatgpt-business': {
+    name: 'ChatGPT Business (3 seats)',
+    type: 'codex-cli',
+    baseUrl: '',
+    cliCommand: 'codex',
+    models: { fast: '', balanced: '', heavy: '' },
+    keyStrategy: 'round-robin',
+    rotation: { mode: 'round-robin', intervalSec: 300, perRequests: 5 },
+    antiBan: { enabled: true, minIntervalMs: 4000, maxIntervalMs: 9000, maxRpm: 15 },
+    isMainFallback: false,
+  },
   'agy-cli': {
     name: 'Antigravity CLI (agy)',
     type: 'agy-cli',
@@ -92,11 +96,11 @@ const PRESETS = {
 const state = {
   config: null,
   health: {},
-  lastActive: null,
+  connected: false,
   stats: {},
   activeRequests: new Map(),
-  history: [],
-  savedOutputs: [],
+  latest: null,
+  output: null,
 };
 
 function esc(s) {
@@ -105,13 +109,6 @@ function esc(s) {
     .replace(/</g, '&lt;')
     .replace(/>/g, '&gt;')
     .replace(/"/g, '&quot;');
-}
-
-function fmtCompact(n) {
-  const num = Number(n || 0);
-  if (num >= 1_000_000) return `${(num / 1_000_000).toFixed(1)}M`;
-  if (num >= 1_000) return `${(num / 1_000).toFixed(1)}k`;
-  return String(num);
 }
 
 function fmtTime(ts) {
@@ -131,236 +128,16 @@ function toast(msg, type = 'info') {
 async function api(url, method = 'GET', body = null) {
   const res = await fetch(url, {
     method,
-    headers: body ? { 'Content-Type': 'application/json' } : undefined,
+    headers: body ? { 'Content-Type': 'application/json', ...(url === '/api/claude' ? { 'X-Router-Action': 'repair' } : {}) } : undefined,
     body: body ? JSON.stringify(body) : undefined,
   });
+  if (res.status === 404 && url === '/api/claude') {
+    // Static assets update immediately, while an older Node process may still own the port.
+    return { legacy: true, profiles: [], codexModels: [] };
+  }
   const json = await res.json();
   if (!res.ok) throw new Error(json.error || `HTTP ${res.status}`);
   return json;
-}
-
-// ---------- Theme ----------
-function initTheme() {
-  const saved = localStorage.getItem('qr_theme') || 'dark';
-  document.documentElement.setAttribute('data-theme', saved);
-  document.getElementById('btnThemeToggle').textContent = saved === 'dark' ? '☀' : '☾';
-}
-document.getElementById('btnThemeToggle').onclick = () => {
-  const curr = document.documentElement.getAttribute('data-theme') || 'dark';
-  const next = curr === 'dark' ? 'light' : 'dark';
-  document.documentElement.setAttribute('data-theme', next);
-  localStorage.setItem('qr_theme', next);
-  document.getElementById('btnThemeToggle').textContent = next === 'dark' ? '☀' : '☾';
-};
-
-// ---------- View Switching ----------
-function switchView(viewName) {
-  document.querySelectorAll('.nav-btn').forEach((b) => b.classList.toggle('active', b.dataset.view === viewName));
-  document.querySelectorAll('.view').forEach((v) => v.classList.toggle('active', v.id === `view-${viewName}`));
-}
-
-document.querySelectorAll('.nav-btn').forEach((b) => {
-  b.onclick = () => switchView(b.dataset.view);
-});
-document.getElementById('btnGoProviders').onclick = () => switchView('providers');
-
-document.querySelectorAll('.subtab').forEach((b) => {
-  b.onclick = () => {
-    document.querySelectorAll('.subtab').forEach((x) => x.classList.toggle('active', x === b));
-    document.querySelectorAll('.subpane').forEach((p) => p.classList.toggle('active', p.id === `subpane-${b.dataset.subtab}`));
-  };
-});
-
-// ---------- Rendering ----------
-
-function renderHero() {
-  const dot = document.getElementById('headerDot');
-  const heroCard = document.getElementById('heroCard');
-  const statusLbl = document.getElementById('heroStatusLabel');
-  const quotaTag = document.getElementById('heroQuotaTag');
-  const modelEl = document.getElementById('heroModelName');
-  const sourceEl = document.getElementById('heroSourceLine');
-  const liveBox = document.getElementById('heroLiveBox');
-  const liveMeta = document.getElementById('heroLiveMeta');
-  const liveText = document.getElementById('heroLiveText');
-  const activeBadge = document.getElementById('activeCountBadge');
-
-  const running = Array.from(state.activeRequests.values());
-  activeBadge.textContent = String(running.length);
-  activeBadge.classList.toggle('hidden', running.length === 0);
-
-  if (running.length > 0) {
-    const r = running[0];
-    dot.className = 'status-ring running';
-    heroCard.classList.add('is-running');
-    statusLbl.textContent = running.length > 1 ? `Đang chạy song song ${running.length} Agent` : 'Đang xử lý câu hỏi...';
-    quotaTag.className = 'quota-tag tag-running';
-    quotaTag.textContent = 'Đang chạy';
-    modelEl.textContent = r.activeModel || 'Đang chọn model...';
-    sourceEl.textContent = `Quota: ${r.activeProviderName || 'Router'}${r.activeKeyLabel ? ` · ${r.activeKeyLabel}` : ''}`;
-
-    liveBox.classList.remove('hidden');
-    liveMeta.textContent = `${r.label} · ${r.activeProviderName || '...'}`;
-    liveText.textContent = r.streamText || 'Đang chờ phản hồi đầu tiên...';
-    liveText.scrollTop = liveText.scrollHeight;
-  } else {
-    heroCard.classList.remove('is-running');
-    liveBox.classList.add('hidden');
-    const mode = state.config?.routing?.mode;
-
-    if (mode === 'claude_main') {
-      dot.className = 'status-ring warn';
-      statusLbl.textContent = 'Chế độ hiện tại';
-      quotaTag.className = 'quota-tag tag-main';
-      quotaTag.textContent = 'Acc Claude chính';
-      modelEl.textContent = 'Claude Desktop';
-      sourceEl.textContent = 'Đang nhường cho Claude chính tự trả lời trực tiếp';
-    } else if (state.lastActive) {
-      const isMain = state.lastActive.isMainFallback;
-      dot.className = isMain ? 'status-ring warn' : 'status-ring ok';
-      statusLbl.textContent = `Vừa chạy lúc ${fmtTime(state.lastActive.at)}`;
-      quotaTag.className = isMain ? 'quota-tag tag-main' : 'quota-tag tag-external';
-      quotaTag.textContent = isMain ? 'Dự phòng cuối' : 'Quota ngoài acc chính';
-      modelEl.textContent = state.lastActive.model || state.lastActive.providerName;
-      sourceEl.textContent = `Trừ quota: ${state.lastActive.providerName} · ${state.lastActive.keyLabel}`;
-    } else {
-      dot.className = 'status-ring ok';
-      statusLbl.textContent = 'Sẵn sàng kết nối Claude Desktop';
-      quotaTag.className = 'quota-tag tag-external';
-      quotaTag.textContent = 'Ngoài acc chính';
-      const firstReady = (state.config?.providers || []).find((p) => p.enabled && !p.isMainFallback && (CLI_TYPES.has(p.type) || p.apiKeys.some((k) => k.enabled && k.hasKey)));
-      if (firstReady) {
-        modelEl.textContent = firstReady.models?.balanced || firstReady.model || firstReady.name;
-        sourceEl.textContent = `Lượt tới sẽ ưu tiên: ${firstReady.name}`;
-      } else {
-        modelEl.textContent = 'Chưa có nguồn nào bật';
-        sourceEl.textContent = 'Vào tab "Nguồn & Key" để bật hoặc dán API key';
-      }
-    }
-  }
-
-  const s = state.stats || {};
-  document.getElementById('statExternal').textContent = fmtCompact(s.externalHandled);
-  document.getElementById('statFailover').textContent = fmtCompact(s.failoverCount);
-  document.getElementById('statMainFallback').textContent = fmtCompact(s.mainFallbackHandled);
-  document.getElementById('statTokens').textContent = fmtCompact((s.totalInputTokens || 0) + (s.totalOutputTokens || 0));
-}
-
-function renderControls() {
-  if (!state.config) return;
-  const { routing, providers } = state.config;
-
-  document.querySelectorAll('#modeSegmented .seg-item').forEach((b) => {
-    b.classList.toggle('active', b.dataset.mode === routing.mode);
-  });
-  document.querySelectorAll('#tierSegmented .seg-item').forEach((b) => {
-    b.classList.toggle('active', b.dataset.tier === (routing.tierMode || 'auto'));
-  });
-
-  document.getElementById('chkEconomy').checked = routing.outputMode === 'economy';
-  document.getElementById('chkAutoPopup').checked = routing.autoOpenDashboard !== false;
-
-  // Build grouped Quick Model Picker across all enabled providers & their models!
-  const picker = document.getElementById('quickModelPicker');
-  const currentVal =
-    routing.mode === 'manual' && routing.pinnedProviderId
-      ? `${routing.pinnedProviderId}::${routing.pinnedModel || ''}`
-      : 'AUTO';
-
-  let html = `<option value="AUTO" ${currentVal === 'AUTO' ? 'selected' : ''}>🌊 Tự động theo hàng đợi &amp; độ khó (${TIER_LABELS[routing.tierMode || 'auto']})</option>`;
-
-  for (const p of providers) {
-    const isCli = CLI_TYPES.has(p.type);
-    const hasUsable = isCli || p.apiKeys.some((k) => k.enabled && k.hasKey);
-    if (!p.enabled && !(routing.mode === 'manual' && routing.pinnedProviderId === p.id)) continue;
-
-    if (isCli) {
-      const val = `${p.id}::`;
-      html += `<option value="${esc(val)}" ${currentVal === val ? 'selected' : ''}>🖥 ${esc(p.name)}${p.model ? ` (${esc(p.model)})` : ''}</option>`;
-      continue;
-    }
-
-    const modelSet = new Set();
-    const m = p.models || {};
-    if (m.fast) modelSet.add(m.fast);
-    if (m.balanced) modelSet.add(m.balanced);
-    if (m.heavy) modelSet.add(m.heavy);
-    if (p.model) modelSet.add(p.model);
-    for (const am of (p.availableModels || []).slice(0, 12)) modelSet.add(am);
-
-    const statusMark = hasUsable ? '' : ' (chưa có key)';
-    html += `<optgroup label="${esc(p.name)}${statusMark}">`;
-    const defVal = `${p.id}::`;
-    html += `<option value="${esc(defVal)}" ${currentVal === defVal ? 'selected' : ''}>📌 ${esc(p.name)} — Tự chọn Nhẹ/Vừa/Nặng</option>`;
-
-    for (const modelName of modelSet) {
-      const tags = [];
-      if (modelName === m.fast) tags.push('Nhẹ');
-      if (modelName === m.balanced) tags.push('Vừa');
-      if (modelName === m.heavy) tags.push('Nặng');
-      const tagStr = tags.length ? ` [${tags.join('/')}]` : '';
-      const val = `${p.id}::${modelName}`;
-      html += `<option value="${esc(val)}" ${currentVal === val ? 'selected' : ''}>${esc(modelName)}${tagStr}</option>`;
-    }
-    html += `</optgroup>`;
-  }
-
-  picker.innerHTML = html;
-}
-
-function getProviderHealthSummary(p) {
-  const isCli = CLI_TYPES.has(p.type);
-  if (isCli) {
-    const h = state.health[`${p.id}::cli`];
-    if (h?.cooldownRemainingSec > 0) return { dot: 'cool', text: `Chờ ${h.cooldownRemainingSec}s` };
-    if (h?.status === 'error') return { dot: 'err', text: 'Lỗi CLI' };
-    return { dot: 'ok', text: p.model || p.cliCommand || p.type };
-  }
-  const usable = p.apiKeys.filter((k) => k.enabled && k.hasKey);
-  if (usable.length === 0) return { dot: 'err', text: 'Chưa dán key' };
-  const ready = usable.filter((k) => !(state.health[`${p.id}::${k.id}`]?.cooldownRemainingSec > 0));
-  if (ready.length === 0) return { dot: 'cool', text: 'Đang cooldown' };
-  const m = p.models || {};
-  const uniqModels = [...new Set([m.fast, m.balanced, m.heavy].filter(Boolean))];
-  return {
-    dot: 'ok',
-    text: `${ready.length}/${usable.length} key · ${uniqModels.length > 1 ? `${uniqModels.length} model` : uniqModels[0] || p.model}`,
-  };
-}
-
-function renderMiniQueue() {
-  if (!state.config) return;
-  const wrap = document.getElementById('miniQueueList');
-  const routing = state.config.routing;
-  const enabled = (state.config.providers || []).filter((p) => {
-    if (!p.enabled) return false;
-    return CLI_TYPES.has(p.type) || p.apiKeys.some((k) => k.enabled && k.hasKey);
-  });
-
-  if (enabled.length === 0) {
-    wrap.innerHTML = `<div class="empty">Chưa có nguồn nào sẵn sàng. Vào <b>Nguồn &amp; Key</b> để dán key hoặc bật CLI.</div>`;
-    return;
-  }
-
-  wrap.innerHTML = enabled
-    .slice(0, 6)
-    .map((p, idx) => {
-      const hs = getProviderHealthSummary(p);
-      const isPinned = routing.mode === 'manual' && routing.pinnedProviderId === p.id;
-      return `
-        <div class="mini-row ${isPinned ? 'is-pinned' : ''}">
-          <div class="mini-row-left">
-            <span class="mini-dot ${hs.dot === 'ok' ? '' : hs.dot}"></span>
-            <div class="mini-info">
-              <span class="mini-name">${idx + 1}. ${esc(p.name)}</span>
-              <span class="mini-sub">${esc(hs.text)}${p.isMainFallback ? ' · Dự phòng cuối' : ''}</span>
-            </div>
-          </div>
-          <button class="mini-icon" data-quick-pin="${esc(p.id)}" title="Đổi ngay sang nguồn này">${isPinned ? '📌 Đang ghim' : 'Dùng ngay'}</button>
-        </div>
-      `;
-    })
-    .join('');
 }
 
 function renderProviders() {
@@ -370,7 +147,7 @@ function renderProviders() {
   const routing = state.config.routing;
 
   if (providers.length === 0) {
-    wrap.innerHTML = `<div class="empty">Chưa có nguồn nào. Bấm "+ Thêm nguồn mới".</div>`;
+    wrap.innerHTML = `<div class="empty">Chưa có nguồn nào. Bấm "+ Thêm provider".</div>`;
     return;
   }
 
@@ -384,17 +161,17 @@ function renderProviders() {
       if (isCli) {
         const h = state.health[`${p.id}::cli`];
         const cls = h?.cooldownRemainingSec > 0 ? 'k-cool' : h?.status === 'error' ? 'k-err' : 'k-ok';
-        const txt = h?.cooldownRemainingSec > 0 ? `Chờ ${h.cooldownRemainingSec}s` : 'Sẵn sàng';
+        const txt = h?.cooldownRemainingSec > 0 ? `Chờ ${h.cooldownRemainingSec}s` : h?.successCount ? 'Đã chạy' : 'Chưa thử';
         keysHtml = `<span class="key-pill ${cls}">🖥 ${esc(p.cliCommand || p.type)} · ${txt}</span>`;
       } else if (!p.apiKeys.length) {
-        keysHtml = `<span class="key-pill k-empty">Chưa có key — bấm ✎ để dán</span>`;
+        keysHtml = `<span class="key-pill k-empty">Chưa có key — bấm Sửa để dán</span>`;
       } else {
         keysHtml = p.apiKeys
           .map((k) => {
             if (!k.hasKey) return `<span class="key-pill k-empty">${esc(k.label)}: trống</span>`;
             const h = state.health[`${p.id}::${k.id}`];
             let cls = 'k-ok';
-            let st = h?.successCount ? `✓${h.successCount}` : 'OK';
+            let st = h?.successCount ? `✓${h.successCount}` : 'Chưa thử';
             if (!k.enabled) { cls = 'k-empty'; st = 'Tắt'; }
             else if (h?.cooldownRemainingSec > 0) {
               cls = h.errorCategory === 'auth_error' ? 'k-err' : 'k-cool';
@@ -405,7 +182,8 @@ function renderProviders() {
           .join('');
       }
 
-      const tiersHtml = !isCli
+      if (allKeysOff(p)) keysHtml += '<span class="key-pill k-err">Tất cả key đang tắt. Chọn Sửa → Bật key.</span>';
+      const tiersHtml = !isCli || Object.values(m).some(Boolean)
         ? `<div class="prov-tiers">
             <span class="tier-pill">⚡ ${esc(m.fast || '-')}</span>
             <span class="tier-pill">⚖️ ${esc(m.balanced || p.model || '-')}</span>
@@ -424,11 +202,13 @@ function renderProviders() {
             <div class="prov-actions">
               <button class="mini-icon" data-act="up" data-id="${esc(p.id)}" ${idx === 0 ? 'disabled' : ''}>↑</button>
               <button class="mini-icon" data-act="down" data-id="${esc(p.id)}" ${idx === providers.length - 1 ? 'disabled' : ''}>↓</button>
-              <button class="mini-icon" data-act="test" data-id="${esc(p.id)}">⚡</button>
-              <button class="mini-icon" data-act="toggle" data-id="${esc(p.id)}">${p.enabled ? '🟢' : '⚪'}</button>
-              <button class="mini-icon" data-act="edit" data-id="${esc(p.id)}">✎</button>
+              <button class="mini-icon" title="Thử provider" data-act="test" data-id="${esc(p.id)}">⚡</button>
+              <button class="mini-icon" title="Bật hoặc tắt" data-act="toggle" data-id="${esc(p.id)}">${p.enabled ? '🟢' : '⚪'}</button>
+              <button class="chip" title="Sửa provider" data-act="edit" data-id="${esc(p.id)}">Sửa</button>
+              <button class="chip" title="Xóa provider" data-act="delete" data-id="${esc(p.id)}">Xóa</button>
             </div>
           </div>
+          <div class="hint">${esc(p.type)}${!isCli && p.baseUrl ? ' · ' + esc(p.baseUrl) : ''}</div>
           ${tiersHtml}
           <div class="key-pills">${keysHtml}</div>
         </div>
@@ -437,267 +217,14 @@ function renderProviders() {
     .join('');
 }
 
-function renderActivity() {
-  // Active streams
-  const streamWrap = document.getElementById('activeStreamsContainer');
-  const running = Array.from(state.activeRequests.values());
-  if (running.length === 0) {
-    streamWrap.innerHTML = `<div class="empty">Chưa có agent nào đang chạy.</div>`;
-  } else {
-    streamWrap.innerHTML = running
-      .map(
-        (r) => `
-        <div class="log-card" style="border-color:var(--accent)">
-          <div class="log-top">
-            <strong>${esc(r.label)} · ${esc(r.activeModel || '...')}</strong>
-            <span class="quota-tag tag-running">● Live</span>
-          </div>
-          <div class="log-sub">${esc(r.activeProviderName)} ${r.activeKeyLabel ? `· ${esc(r.activeKeyLabel)}` : ''}</div>
-          <pre class="code-box" id="live-req-${esc(r.id)}" style="margin-top:8px;">${esc(r.streamText || 'Đang chờ...')}</pre>
-        </div>`
-      )
-      .join('');
-  }
-
-  // History
-  const histWrap = document.getElementById('historyList');
-  if (!state.history.length) {
-    histWrap.innerHTML = `<div class="empty">Chưa có lịch sử request nào.</div>`;
-  } else {
-    histWrap.innerHTML = state.history
-      .map((h) => {
-        const badge =
-          h.status === 'completed'
-            ? `<span class="quota-tag tag-external">${(h.latencyMs / 1000).toFixed(1)}s</span>`
-            : h.status === 'claude_main'
-              ? `<span class="quota-tag tag-main">Acc chính</span>`
-              : `<span class="quota-tag" style="background:var(--red-soft);color:var(--red)">Lỗi</span>`;
-        const trail = (h.attempts || [])
-          .filter((a) => a.status === 'ok' || a.status === 'failed')
-          .map((a) =>
-            a.status === 'ok'
-              ? `<span class="trail-chip ok">✓ ${esc(a.providerName)} (${esc(a.model)})</span>`
-              : `<span class="trail-chip fail" title="${esc(a.error || '')}">✕ ${esc(a.providerName)} [${esc(a.category)}]</span>`
-          )
-          .join(' → ');
-        return `
-          <div class="log-card">
-            <div class="log-top">
-              <strong>${esc(h.activeModel || h.activeProviderName || h.label)}</strong>
-              ${badge}
-            </div>
-            <div class="log-sub">${esc(h.activeProviderName)} · ${fmtTime(h.finishedAt || h.startedAt)}</div>
-            <div class="log-sub" style="margin-top:3px;">${esc(h.promptPreview)}</div>
-            ${trail ? `<div class="trail">${trail}</div>` : ''}
-          </div>`;
-      })
-      .join('');
-  }
-
-  // Saved outputs
-  const outWrap = document.getElementById('savedOutputsList');
-  if (!state.savedOutputs.length) {
-    outWrap.innerHTML = `<div class="empty">Khi bật "Tiết kiệm quota bài dài", các bài viết dài sẽ hiện đầy đủ ở đây để bạn đọc &amp; copy.</div>`;
-  } else {
-    outWrap.innerHTML = state.savedOutputs
-      .map(
-        (o) => `
-        <div class="log-card">
-          <div class="log-top">
-            <strong>${esc(o.title)}</strong>
-            <button class="btn btn-primary btn-sm" data-view-output="${esc(o.id)}">Đọc &amp; Copy</button>
-          </div>
-          <div class="log-sub">${esc(o.providerName)} · ${esc(o.model)} · ${fmtCompact(o.charCount)} ký tự</div>
-        </div>`
-      )
-      .join('');
-  }
-}
-
-function renderAll() {
-  renderHero();
-  renderControls();
-  renderMiniQueue();
-  renderProviders();
-  renderActivity();
-}
-
-// ---------- SSE ----------
-function connectSse() {
-  const isMini = new URLSearchParams(window.location.search).get('mini') === '1';
-  const es = new EventSource(isMini ? '/api/events?mini=1' : '/api/events');
-  es.addEventListener('snapshot', (e) => {
-    const snap = JSON.parse(e.data);
-    state.config = snap.config;
-    state.health = snap.health || {};
-    state.lastActive = snap.lastActive;
-    state.stats = snap.stats || {};
-    state.history = snap.history || [];
-    state.savedOutputs = snap.savedOutputs || [];
-    state.activeRequests.clear();
-    for (const r of snap.activeRequests || []) state.activeRequests.set(r.id, r);
-    renderAll();
-  });
-  es.addEventListener('config_updated', (e) => {
-    state.config = JSON.parse(e.data).config;
-    renderHero();
-    renderControls();
-    renderMiniQueue();
-    renderProviders();
-  });
-  es.addEventListener('health', (e) => {
-    const d = JSON.parse(e.data);
-    if (d.health) state.health = d.health;
-    if (d.lastActive !== undefined) state.lastActive = d.lastActive;
-    if (d.stats) state.stats = d.stats;
-    renderHero();
-    renderMiniQueue();
-    renderProviders();
-  });
-  es.addEventListener('request_start', (e) => {
-    const d = JSON.parse(e.data);
-    state.activeRequests.set(d.request.id, d.request);
-    if (d.stats) state.stats = d.stats;
-    renderHero();
-    renderActivity();
-  });
-  es.addEventListener('request_update', (e) => {
-    const d = JSON.parse(e.data);
-    state.activeRequests.set(d.request.id, d.request);
-    if (d.stats) state.stats = d.stats;
-    renderHero();
-    renderActivity();
-  });
-  es.addEventListener('stream_delta', (e) => {
-    const d = JSON.parse(e.data);
-    const req = state.activeRequests.get(d.reqId);
-    if (!req) return;
-    req.streamText = (req.streamText || '') + (d.delta || '');
-    const heroText = document.getElementById('heroLiveText');
-    if (heroText) {
-      heroText.textContent = req.streamText;
-      heroText.scrollTop = heroText.scrollHeight;
-    }
-    const actEl = document.getElementById(`live-req-${d.reqId}`);
-    if (actEl) {
-      actEl.textContent = req.streamText;
-      actEl.scrollTop = actEl.scrollHeight;
-    }
-  });
-  es.addEventListener('request_finish', (e) => {
-    const d = JSON.parse(e.data);
-    state.activeRequests.delete(d.request.id);
-    state.history.unshift(d.request);
-    if (state.history.length > 50) state.history.length = 50;
-    if (d.lastActive !== undefined) state.lastActive = d.lastActive;
-    if (d.stats) state.stats = d.stats;
-    renderHero();
-    renderMiniQueue();
-    renderActivity();
-  });
-  es.addEventListener('output_saved', (e) => {
-    state.savedOutputs.unshift(JSON.parse(e.data).output);
-    renderActivity();
-  });
-}
-
-setInterval(() => {
-  let dirty = false;
-  for (const h of Object.values(state.health)) {
-    if (h.cooldownRemainingSec > 0) {
-      h.cooldownRemainingSec = Math.max(0, h.cooldownRemainingSec - 1);
-      dirty = true;
-    }
-  }
-  if (dirty) {
-    renderMiniQueue();
-    renderProviders();
-  }
-}, 1000);
-
-// ---------- Controls Binding ----------
-
-let isPinnedOnTop = new URLSearchParams(window.location.search).get('mini') === '1';
-if (isPinnedOnTop) {
-  document.getElementById('btnPinOnTop').classList.add('is-on');
-}
-document.getElementById('btnPinOnTop').onclick = async () => {
-  isPinnedOnTop = !isPinnedOnTop;
-  await api('/api/pin-window', 'POST', { topMost: isPinnedOnTop });
-  document.getElementById('btnPinOnTop').classList.toggle('is-on', isPinnedOnTop);
-  toast(isPinnedOnTop ? 'Đã ghim Widget luôn nổi trên cùng!' : 'Đã bỏ ghim nổi trên cùng', 'ok');
-};
-
-document.getElementById('btnPopMini').onclick = async () => {
-  await api('/api/open-dashboard', 'POST', { force: true });
-  toast('Đã mở cửa sổ mini riêng đặt cạnh Claude!', 'ok');
-};
-
-document.querySelectorAll('#modeSegmented .seg-item').forEach((b) => {
-  b.onclick = async () => {
-    const mode = b.dataset.mode;
-    const patch = { mode };
-    if (mode === 'manual' && !state.config?.routing?.pinnedProviderId && state.config?.providers?.length) {
-      patch.pinnedProviderId = state.config.providers[0].id;
-    }
-    if (mode === 'auto') {
-      patch.pinnedModel = '';
-    }
-    await api('/api/routing', 'PATCH', patch);
-    toast(`Chế độ: ${b.textContent.trim()}`, 'ok');
-  };
-});
-
-document.querySelectorAll('#tierSegmented .seg-item').forEach((b) => {
-  b.onclick = async () => {
-    await api('/api/routing', 'PATCH', { tierMode: b.dataset.tier, pinnedModel: '' });
-    toast(`Mức Model: ${b.textContent.trim()}`, 'ok');
-  };
-});
-
-document.getElementById('quickModelPicker').onchange = async (e) => {
-  const val = e.target.value;
-  if (val === 'AUTO') {
-    await api('/api/routing', 'PATCH', { mode: 'auto', pinnedProviderId: '', pinnedModel: '' });
-    toast('Đã chuyển về Tự động theo hàng đợi & độ khó', 'ok');
-    return;
-  }
-  const [providerId, model] = val.split('::');
-  await api('/api/routing', 'PATCH', {
-    mode: 'manual',
-    pinnedProviderId: providerId,
-    pinnedModel: model || '',
-  });
-  toast(`Đã đổi ngay sang: ${model || providerId}`, 'ok');
-};
-
-document.getElementById('chkEconomy').onchange = async (e) => {
-  await api('/api/routing', 'PATCH', { outputMode: e.target.checked ? 'economy' : 'full' });
-  toast(e.target.checked ? 'Đã bật Tiết kiệm quota bài dài' : 'Đã chuyển về Trả đầy đủ', 'ok');
-};
-
-document.getElementById('chkAutoPopup').onchange = async (e) => {
-  await api('/api/routing', 'PATCH', { autoOpenDashboard: e.target.checked });
-  toast(e.target.checked ? 'Sẽ tự bật Widget khi mở Claude Desktop' : 'Đã tắt tự bật Widget', 'ok');
-};
-
-document.getElementById('miniQueueList').addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-quick-pin]');
-  if (!btn) return;
-  const id = btn.dataset.quickPin;
-  const p = state.config?.providers?.find((x) => x.id === id);
-  await api('/api/routing', 'PATCH', { mode: 'manual', pinnedProviderId: id, pinnedModel: '' });
-  toast(`Đang ghim: ${p?.name || id}`, 'ok');
-});
-
-document.getElementById('btnResetAllCooldown').onclick = async () => {
-  await api('/api/cooldown/clear', 'POST', {});
-  toast('Đã xoá toàn bộ cooldown!', 'ok');
-};
-
 // ---------- Provider Modal CRUD ----------
 
 let editingKeyRows = [];
+
+function allKeysOff(provider) {
+  return !CLI_TYPES.has(provider.type) && provider.apiKeys.some(k => k.hasKey)
+    && !provider.apiKeys.some(k => k.hasKey && k.enabled);
+}
 
 function renderKeyRows() {
   document.getElementById('fKeyRows').innerHTML = editingKeyRows
@@ -706,7 +233,7 @@ function renderKeyRows() {
       <div class="key-row" data-kidx="${idx}">
         <input type="text" class="k-label" value="${esc(k.label)}" placeholder="Key #${idx + 1}" />
         <input type="password" class="k-secret" value="${esc(k.newKey || '')}" placeholder="${k.hasKey ? `${esc(k.maskedKey)} (giữ nguyên)` : 'Dán API key...'}" />
-        <input type="checkbox" class="k-enabled" ${k.enabled !== false ? 'checked' : ''} title="Bật key" />
+        <label class="check-item"><input type="checkbox" class="k-enabled" ${k.enabled !== false ? 'checked' : ''} />Bật key</label>
         <button type="button" class="mini-icon k-del">✕</button>
       </div>`
     )
@@ -723,7 +250,41 @@ function syncKeyRows() {
   });
 }
 
+const apiDefaults = {
+  'openai-compat': [PRESETS.openai.baseUrl, '/chat/completions'],
+  'anthropic-api': [PRESETS['anthropic-multi'].baseUrl, '/v1/messages'],
+  'gemini-api': [PRESETS['gemini-api'].baseUrl, '/models/{model}:generateContent'],
+};
+
+function normalizeApiBase(type, value) {
+  const base = value.trim().replace(/\/+$/, '');
+  if (type === 'anthropic-api') return base.replace(/\/v1(?:\/messages)?$/, '');
+  if (type === 'openai-compat') return base.replace(/\/chat\/completions$/, '');
+  return base;
+}
+
+function previewUrl() {
+  const type = $('fType').value;
+  const input = $('fBaseUrl');
+  const preview = $('urlPreview');
+  input.disabled = preview.hidden = CLI_TYPES.has(type);
+  input.setCustomValidity('');
+  if (input.disabled) return;
+  const [fallback, suffix] = apiDefaults[type];
+  input.placeholder = fallback;
+  const base = normalizeApiBase(type, input.value.trim() || fallback);
+  try {
+    const url = new URL(base);
+    if (!/^https?:\/\//i.test(base) || url.username || url.password || /[?#]/.test(base)) throw new Error();
+    preview.textContent = 'Gửi tới ' + base + suffix;
+  } catch {
+    preview.textContent = 'Nhập URL http hoặc https, không kèm mật khẩu, tham số hay API key.';
+    input.setCustomValidity(preview.textContent);
+  }
+}
+
 function updateModalVisibility() {
+  previewUrl();
   const type = document.getElementById('fType').value;
   const isCli = CLI_TYPES.has(type);
   const hasId = Boolean(document.getElementById('fId').value);
@@ -731,6 +292,8 @@ function updateModalVisibility() {
   document.getElementById('fCliWrap').classList.toggle('hidden', !isCli);
   document.getElementById('fKeysSection').classList.toggle('hidden', isCli);
   document.getElementById('btnFetchModels').classList.toggle('hidden', isCli || !hasId);
+  document.getElementById('fRotateWrap').classList.toggle('hidden', isCli);
+  document.getElementById('fAntiBanWrap').classList.toggle('hidden', isCli);
 }
 
 function fillModelDatalist(models) {
@@ -740,7 +303,7 @@ function fillModelDatalist(models) {
 }
 
 function openProviderModal(p = null) {
-  document.getElementById('modalTitle').textContent = p ? `Sửa: ${p.name}` : 'Thêm nguồn mới';
+  document.getElementById('modalTitle').textContent = p ? `Sửa: ${p.name}` : 'Thêm provider';
   document.getElementById('fId').value = p?.id || '';
   document.getElementById('fName').value = p?.name || '';
   document.getElementById('fType').value = p?.type || 'openai-compat';
@@ -751,11 +314,20 @@ function openProviderModal(p = null) {
   document.getElementById('fCliCommand').value = p?.cliCommand || '';
   document.getElementById('fCliArgs').value = (p?.cliArgs || []).join(', ');
   document.getElementById('fKeyStrategy').value = p?.keyStrategy || 'round-robin';
+  document.getElementById('fRotateMode').value = p?.rotation?.mode || 'round-robin';
+  document.getElementById('fRotateEvery').value =
+    p?.rotation?.mode === 'time' ? (p?.rotation?.intervalSec ?? '')
+    : p?.rotation?.mode === 'requests' ? (p?.rotation?.perRequests ?? '')
+    : '';
+  document.getElementById('fAntiBan').checked = Boolean(p?.antiBan?.enabled);
+  document.getElementById('fAntiBanMinMs').value = p?.antiBan?.minIntervalMs ?? '';
+  document.getElementById('fAntiBanMaxMs').value = p?.antiBan?.maxIntervalMs ?? '';
+  document.getElementById('fAntiBanRpm').value = p?.antiBan?.maxRpm ?? '';
   document.getElementById('fEnabled').checked = p ? p.enabled !== false : true;
   document.getElementById('fIsMainFallback').checked = Boolean(p?.isMainFallback);
   document.getElementById('fBulkKeys').value = '';
   document.getElementById('btnDeleteProvider').classList.toggle('hidden', !p);
-  fillModelDatalist(p?.availableModels || []);
+  fillModelDatalist(p ? modelsFor(p) : []);
 
   editingKeyRows = (p?.apiKeys || []).map((k) => ({
     id: k.id,
@@ -771,6 +343,7 @@ function openProviderModal(p = null) {
   renderKeyRows();
   updateModalVisibility();
   document.getElementById('providerModal').classList.remove('hidden');
+  document.querySelector('#providerModal .modal').scrollTop = 0;
 }
 
 function closeProviderModal() {
@@ -780,6 +353,7 @@ function closeProviderModal() {
 document.getElementById('btnAddProvider').onclick = () => openProviderModal(null);
 document.getElementById('btnCloseModal').onclick = closeProviderModal;
 document.getElementById('btnCancelModal').onclick = closeProviderModal;
+document.getElementById('fBaseUrl').oninput = previewUrl;
 document.getElementById('fType').onchange = updateModalVisibility;
 
 document.getElementById('btnAddKeyRow').onclick = () => {
@@ -807,6 +381,16 @@ document.querySelectorAll('.preset-bar .chip').forEach((chip) => {
     document.getElementById('fModelBalanced').value = pr.models?.balanced || '';
     document.getElementById('fModelHeavy').value = pr.models?.heavy || '';
     document.getElementById('fCliCommand').value = pr.cliCommand || '';
+    document.getElementById('fKeyStrategy').value = pr.keyStrategy || 'round-robin';
+    document.getElementById('fRotateMode').value = pr.rotation?.mode || 'round-robin';
+    document.getElementById('fRotateEvery').value =
+      pr.rotation?.mode === 'time' ? (pr.rotation?.intervalSec ?? '')
+      : pr.rotation?.mode === 'requests' ? (pr.rotation?.perRequests ?? '')
+      : '';
+    document.getElementById('fAntiBan').checked = Boolean(pr.antiBan?.enabled);
+    document.getElementById('fAntiBanMinMs').value = pr.antiBan?.minIntervalMs ?? '';
+    document.getElementById('fAntiBanMaxMs').value = pr.antiBan?.maxIntervalMs ?? '';
+    document.getElementById('fAntiBanRpm').value = pr.antiBan?.maxRpm ?? '';
     document.getElementById('fIsMainFallback').checked = Boolean(pr.isMainFallback);
     updateModalVisibility();
   };
@@ -861,11 +445,32 @@ document.getElementById('providerForm').onsubmit = async (e) => {
     cliCommand: document.getElementById('fCliCommand').value.trim(),
     cliArgs: cliArgsRaw ? cliArgsRaw.split(',').map((s) => s.trim()).filter(Boolean) : [],
     keyStrategy: document.getElementById('fKeyStrategy').value,
+    rotation: {
+      mode: document.getElementById('fRotateMode').value,
+      intervalSec: Number(document.getElementById('fRotateEvery').value) || 300,
+      perRequests: Number(document.getElementById('fRotateEvery').value) || 5,
+    },
+    antiBan: {
+      enabled: document.getElementById('fAntiBan').checked,
+      minIntervalMs: Number(document.getElementById('fAntiBanMinMs').value) || 0,
+      maxIntervalMs: Number(document.getElementById('fAntiBanMaxMs').value) || 0,
+      maxRpm: Number(document.getElementById('fAntiBanRpm').value) || 0,
+    },
     enabled: document.getElementById('fEnabled').checked,
     isMainFallback: document.getElementById('fIsMainFallback').checked,
     apiKeys,
   };
 
+  const previous = state.config.providers.find(p => p.id === payload.id);
+  if (!CLI_TYPES.has(payload.type)) {
+    payload.baseUrl = normalizeApiBase(payload.type, payload.baseUrl);
+    const target = payload.baseUrl || apiDefaults[payload.type][0];
+    const oldTarget = previous?.baseUrl || apiDefaults[previous?.type]?.[0];
+    if (previous && (previous.type !== payload.type || oldTarget !== target)) {
+      payload.availableModels = [];
+      if (apiKeys.some(k => k.keepExisting) && !confirm('Tiếp tục dùng key đã lưu với ' + target + '?')) return;
+    }
+  }
   try {
     await api('/api/providers', 'POST', payload);
     closeProviderModal();
@@ -875,13 +480,18 @@ document.getElementById('providerForm').onsubmit = async (e) => {
   }
 };
 
-document.getElementById('btnDeleteProvider').onclick = async () => {
-  const id = document.getElementById('fId').value;
-  if (!id || !confirm('Xoá nguồn này?')) return;
-  await api(`/api/providers/${encodeURIComponent(id)}`, 'DELETE');
-  closeProviderModal();
-  toast('Đã xoá nguồn', 'ok');
-};
+async function deleteProvider(id) {
+  const provider = state.config.providers.find(p => p.id === id);
+  if (!provider || !confirm(`Xóa “${provider.name}” và các key đã lưu khỏi Quota Router?`)) return;
+  try {
+    await api(`/api/providers/${encodeURIComponent(id)}`, 'DELETE');
+    if ($('fId').value === id) closeProviderModal();
+    toast('Đã xóa ' + provider.name, 'ok');
+  } catch (err) {
+    toast(err.message, 'err');
+  }
+}
+document.getElementById('btnDeleteProvider').onclick = () => deleteProvider($('fId').value);
 
 document.getElementById('providerList').addEventListener('click', async (e) => {
   const btn = e.target.closest('[data-act]');
@@ -893,6 +503,7 @@ document.getElementById('providerList').addEventListener('click', async (e) => {
 
   try {
     if (act === 'edit') openProviderModal(providers[idx]);
+    else if (act === 'delete') await deleteProvider(id);
     else if (act === 'toggle') {
       await api('/api/providers', 'POST', { id, enabled: !providers[idx].enabled });
     } else if (act === 'up' || act === 'down') {
@@ -902,6 +513,12 @@ document.getElementById('providerList').addEventListener('click', async (e) => {
       [ids[idx], ids[swap]] = [ids[swap], ids[idx]];
       await api('/api/providers/reorder', 'PUT', { orderedIds: ids });
     } else if (act === 'test') {
+      if (allKeysOff(providers[idx])) {
+        openProviderModal(providers[idx]);
+        $('fKeyRows').querySelector('.k-enabled')?.focus();
+        toast('Hãy chọn Bật key rồi lưu lại để thử.', 'err');
+        return;
+      }
       btn.disabled = true;
       btn.textContent = '…';
       try {
@@ -917,69 +534,475 @@ document.getElementById('providerList').addEventListener('click', async (e) => {
   }
 });
 
-// Playground & Copy
-document.getElementById('btnPgSingle').onclick = async () => {
-  const prompt = document.getElementById('pgPrompt').value.trim() || 'Giới thiệu ngắn gọn về bạn bằng tiếng Việt.';
-  const out = document.getElementById('pgResult');
-  out.classList.remove('hidden');
-  out.textContent = 'Đang chạy...';
-  try {
-    const d = await api('/api/playground', 'POST', { prompt });
-    const r = d.result;
-    out.textContent = r.useClaudeMain
-      ? `[Claude chính] ${r.reason}`
-      : `[${r.provider.name} · ${r.model} · ${(r.latencyMs / 1000).toFixed(1)}s]\n\n${r.text}`;
-  } catch (err) {
-    out.textContent = `Lỗi: ${err.message}`;
+
+const $ = id => document.getElementById(id);
+const mini = new URLSearchParams(location.search).get('mini') === '1';
+const number = n => Number(n || 0).toLocaleString('vi-VN');
+const error = err => toast(err.message, 'err');
+const isConfigured = p => CLI_TYPES.has(p.type) || p.apiKeys.some(k => k.enabled && k.hasKey);
+let scanResult, scanId = 0;
+
+function setView(name) {
+  for (const tab of document.querySelectorAll('[data-view]')) {
+    const selected = tab.dataset.view === name;
+    tab.classList.toggle('active', selected);
+    tab.setAttribute('aria-pressed', selected);
+    $(tab.dataset.view).hidden = !selected;
   }
+}
+
+document.querySelectorAll('[data-view]').forEach(tab => tab.onclick = () => setView(tab.dataset.view));
+if (location.hash === '#providers') setView('providers');
+if (mini) {
+  document.title = 'Quota Router Mini';
+  $('window').textContent = '−';
+  $('window').title = 'Thu nhỏ popup';
+  $('window').setAttribute('aria-label', 'Thu nhỏ popup');
+}
+$('window').onclick = () => api(mini ? '/api/minimize' : '/api/open-dashboard', 'POST', { force: true })
+  .then(r => { if (!r.ok) toast('Không điều khiển được cửa sổ.', 'err'); }).catch(error);
+$('btnResetAllCooldown').onclick = () => api('/api/cooldown/clear', 'POST', {}).catch(error);
+
+function sourceOf(req) {
+  if (req.source === 'shortcut') return 'Ctrl + Enter';
+  if (req.source === 'dashboard-memory') return 'Popup · Trí nhớ';
+  if (req.source.startsWith('mcp')) return 'MCP';
+  if (req.source === 'dashboard-direct') return 'Gửi thẳng';
+  if (req.source.startsWith('dashboard')) return 'Dashboard';
+  return req.source === 'proxy-anthropic' ? 'Proxy Anthropic' : 'Proxy OpenAI';
+}
+
+function usageByProvider() {
+  const rows = new Map();
+  for (const h of Object.values(state.health)) {
+    if (!h.successCount && !h.failCount) continue;
+    const p = state.config.providers.find(item => item.id === h.providerId);
+    const row = rows.get(h.providerId) || { name: p?.name || h.providerId, tokens: 0, ok: 0, failed: 0 };
+    row.tokens += h.totalTokens;
+    row.ok += h.successCount;
+    row.failed += h.failCount;
+    rows.set(h.providerId, row);
+  }
+  $('sources').replaceChildren();
+  for (const r of rows.values()) {
+    const item = document.createElement('div');
+    const usage = r.tokens ? number(r.tokens) + ' token' : 'Chưa có số token';
+    item.textContent = r.name + ' · ' + usage + ' · ' + r.ok + ' thành công' + (r.failed ? ' · ' + r.failed + ' lỗi' : '');
+    $('sources').append(item);
+  }
+  if (!rows.size) $('sources').textContent = 'Chưa có lượt nào.';
+}
+
+// Each copied instruction has its own reference. A dashboard send, a heartbeat
+// or a previous tool invocation must never acknowledge the current instruction.
+let pendingTag = sessionStorage.getItem('qrPending') || '';
+let lastMcp;
+let lastGateway;
+function showGatewayReceipt() {
+  const el = $('gatewayReceipt');
+  if (!el) return;
+  const r = lastGateway;
+  const label = !state.connected ? 'Mất kết nối router'
+    : !r ? 'Chưa thấy yêu cầu Gateway gần đây. Kết nối MCP không xác nhận dùng Gateway.'
+    : r.status === 'completed' ? 'Gateway · Đã xử lý'
+    : r.status === 'running' ? 'Gateway · Đang xử lý' : 'Gateway · Đã dừng';
+  el.className = !state.connected || !r ? 'warn' : r.status === 'completed' ? 'ok'
+    : r.status === 'running' ? 'running' : 'warn';
+  el.textContent = [label, state.connected && r && fmtTime(r.finishedAt || r.startedAt),
+    state.connected && r?.activeProviderName, state.connected && r?.activeModel,
+    state.connected && r?.status === 'completed' && !r.usage?.inputTokens && 'Chưa xác nhận token đầu vào'].filter(Boolean).join(' · ');
+}
+function observeMcp(req) {
+  if (req.source !== 'mcp' && req.source !== 'mcp-parallel') return;
+  if (pendingTag && !req.promptPreview?.startsWith(pendingTag)) return;
+  lastMcp = req;
+  if (pendingTag && req.status !== 'running') {
+    pendingTag = '';
+    sessionStorage.removeItem('qrPending');
+  }
+}
+
+function showMcpReceipt() {
+  const el = $('mcpReceipt');
+  const r = lastMcp;
+  const ok = r?.status === 'completed';
+  el.className = ok ? 'ok' : r?.status === 'running' ? 'running' : 'warn';
+  if (!r) {
+    el.textContent = pendingTag ? 'Chưa nhận lệnh ' + pendingTag : 'Chưa thấy lệnh xử lý qua MCP trong các lượt gần đây.';
+    return;
+  }
+  const tag = r.promptPreview?.match(/^\[QR-[A-F0-9]{8}\]/)?.[0];
+  const label = ok ? '✓ MCP' : r.status === 'running' ? 'MCP đang chạy' : 'MCP chưa hoàn tất';
+  el.textContent = [label, tag, fmtTime(r.finishedAt || r.startedAt), r.activeProviderName, displayModel(r.activeModel)].filter(Boolean).join(' · ');
+}
+
+$('delegate').onclick = async () => {
+  const tag = '[QR-' + crypto.randomUUID().slice(0, 8).toUpperCase() + ']';
+  const instruction = 'Gọi router_think trước khi tự phân tích. Mở đầu trường prompt bằng ' + tag
+    + ' rồi ghi yêu cầu bên dưới. Dùng nguồn đang ghim, không đổi cấu hình. Chỉ gửi thông tin cần thiết, không gửi bí mật. '
+    + 'Nếu lỗi hay không có công cụ, chỉ báo lỗi rồi dừng. Nếu thành công, nêu mã, nguồn, model và tóm tắt tối đa 3 dòng. '
+    + 'Không tự đọc lại toàn bài, không thực thi lệnh hay sửa tệp.\n\nYêu cầu của tôi:\n';
+  try {
+    await navigator.clipboard.writeText(instruction);
+    pendingTag = tag;
+    sessionStorage.setItem('qrPending', tag);
+    lastMcp = null;
+    showMcpReceipt();
+    toast('Đã sao chép ' + tag + '. Dán vào Claude rồi thêm yêu cầu ở cuối.', 'ok');
+  } catch (err) { error(err); }
 };
 
-document.getElementById('btnPgParallel').onclick = async () => {
-  const topic = document.getElementById('pgPrompt').value.trim() || 'làm kênh TikTok bán hàng';
-  const out = document.getElementById('pgResult');
-  out.classList.remove('hidden');
-  out.textContent = 'Đang chạy song song 2 Agent...';
-  try {
-    const d = await api('/api/playground', 'POST', {
-      tasks: [
-        { label: 'Agent 1 (Cơ hội)', prompt: `Nêu 3 cơ hội ngắn gọn: ${topic}` },
-        { label: 'Agent 2 (Rủi ro)', prompt: `Nêu 3 rủi ro ngắn gọn: ${topic}` },
-      ],
+function renderStatus() {
+  showGatewayReceipt();
+  quotaControls.render();
+  const { connected, config, activeRequests, latest, stats } = state;
+  const live = [...activeRequests.values()].at(-1);
+  const next = scanResult?.next;
+  const routing = config?.routing;
+  const pin = config?.providers.find(p => p.id === routing.pinnedProviderId);
+  $('online').textContent = connected ? 'Đang bật' : 'Mất kết nối';
+  $('online').className = connected ? 'ok' : 'bad';
+  $('routeLabel').textContent = live ? 'Đang dùng' : 'Lượt tiếp theo';
+  $('activity').textContent = !connected ? 'Ngoại tuyến' : live ? 'Đang chạy · ' + activeRequests.size
+    : !scanResult ? 'Đang quét…' : next ? 'Sẵn sàng' : 'Chưa có nguồn';
+  $('activity').className = !connected || (!next && !live) ? 'warn' : live ? 'running' : 'ok';
+  $('provider').textContent = !connected ? '—' : live ? live.activeProviderName || 'Đang chọn nguồn…'
+    : next?.name || (scanResult ? 'Kiểm tra mục Chi tiết' : '—');
+  $('model').textContent = !connected ? '—' : live ? displayModel(live.activeModel)
+    : next ? displayModel(next.model) : '—';
+  if (routing) {
+    const manual = routing.mode === 'manual' && pin;
+    $('lockRow').hidden = !manual;
+    $('lock').checked = !routing.fallbackOnPinnedError;
+    $('pickerLabel').textContent = manual ? 'Chọn model · ' + (routing.fallbackOnPinnedError ? 'Có dự phòng' : 'Đã khóa nguồn') : 'Chọn model';
+    $('selection').textContent = routing.mode === 'manual' && pin
+      ? pin.name + ' · ' + (routing.pinnedModel || 'Theo cài đặt')
+      : routing.mode === 'claude_main' ? 'Claude chính' : 'Tự động theo thứ tự ưu tiên';
+    $('tier').value = routing.tierMode;
+  }
+  showMcpReceipt();
+  $('delegate').disabled = !connected || !scanResult?.live || !next || routing?.mode === 'claude_main';
+  const a = latest?.usage?.inputTokens || 0;
+  const b = latest?.usage?.outputTokens || 0;
+  const total = stats.totalInputTokens + stats.totalOutputTokens;
+  $('lastTokens').textContent = latest?.status === 'completed' && a+b ? (latest.usage.estimated ? '≈ ' : '') + number(a+b) : '—';
+  $('lastTokens').title = a+b ? 'Vào ' + number(a) + ' · Ra ' + number(b) : '';
+  $('totalTokens').textContent = (!total && stats.missingUsage) ? '—' : (stats.estimated ? '≈ ' : '') + number(total);
+  $('usageNote').textContent = [a+b && ('Vào ' + number(a) + ' · Ra ' + number(b)), stats.estimated && '≈ Số ước tính', stats.missingUsage && 'Có lượt không báo token'].filter(Boolean).join(' · ');
+  const receipt = $('receipt');
+  receipt.className = '';
+  if (!latest) {
+    receipt.textContent = 'Chưa có lệnh nào qua router trong phiên này.';
+  } else {
+    const ok = latest.status === 'completed';
+    const main = latest.status === 'claude_main';
+    receipt.className = ok ? 'ok' : main ? 'warn' : 'bad';
+    receipt.textContent = [ok ? '✓ Thành công' : main ? '⚠ Yêu cầu dùng Claude chính' : '✕ Thất bại',
+      sourceOf(latest), fmtTime(latest.finishedAt), latest.activeProviderName,
+      latest.activeModel && displayModel(latest.activeModel), latest.error].filter(Boolean).join(' · ');
+  }
+  $('readOutput').hidden = !state.output;
+  $('send').disabled = state.sending || (!quotaControls.isPro() && (!connected || !scanResult || scanResult.legacy));
+  $('scan').disabled = !connected || scanResult?.legacy;
+  $('direct').hidden = !quotaControls.isPro() && Boolean(scanResult?.legacy);
+  $('repair').disabled = !connected;
+  if (!connected) $('bridge').textContent = 'Không kiểm tra được kết nối MCP.';
+}
+
+function displayModel(model) {
+  return !model || CLI_TYPES.has(model) ? 'Mặc định của nguồn' : model;
+}
+
+function modelsFor(p) {
+  if (p.type === 'deepseek-harness') return [];
+  const cached = p.type === 'codex-cli' ? scanResult?.codexModels || [] : [];
+  const { pinnedProviderId, pinnedModel } = state.config.routing;
+  return [...new Set([pinnedProviderId === p.id && pinnedModel, p.model,
+    ...Object.values(p.models), ...p.availableModels, ...cached].filter(Boolean))];
+}
+
+function renderModels() {
+  if (!state.config) return;
+  const query = $('search').value.trim().toLowerCase();
+  const { routing } = state.config;
+  const groups = [];
+  for (const p of state.config.providers) {
+    const blocked = p.isMainFallback && routing.blockMainFallback;
+    const why = !p.enabled ? 'Đã tắt' : blocked ? 'Chặn dự phòng' : !isConfigured(p) ? 'Thiếu key' : '';
+    const options = ['', ...modelsFor(p)].filter(m => (p.name + ' ' + m).toLowerCase().includes(query));
+    if (!options.length) continue;
+    const rows = options.map(m => {
+      const chosen = routing.mode === 'manual' && routing.pinnedProviderId === p.id && routing.pinnedModel === m;
+      return '<button class="option" data-provider="' + esc(p.id) + '" data-model="' + esc(m)
+        + '" aria-pressed="' + chosen + '"' + (why ? ' disabled' : '') + '>'
+        + esc(m || (CLI_TYPES.has(p.type) ? 'Mặc định CLI' : 'Theo độ khó')) + (chosen ? ' ✓' : '') + '</button>';
     });
-    out.textContent = d.results
-      .map((r) => (r.ok ? `=== ${r.label} [${r.model}] ===\n${r.text}` : `=== ${r.label} [LỖI] ===\n${r.error}`))
-      .join('\n\n');
-  } catch (err) {
-    out.textContent = `Lỗi: ${err.message}`;
+    groups.push('<div class="group"><strong>' + esc(p.name) + (why ? ' · ' + why : '') + '</strong>' + rows.join('') + '</div>');
   }
+  $('models').innerHTML = groups.join('') || 'Không tìm thấy model.';
+}
+
+async function selectRoute(patch) {
+  try {
+    state.config = (await api('/api/routing', 'PATCH', patch)).config;
+    $('picker').open = false;
+    $('search').value = '';
+    renderModels();
+    renderStatus();
+    scan();
+    toast('Đã áp dụng cho lượt tiếp theo.', 'ok');
+  } catch (err) { error(err); }
+}
+$('models').onclick = e => {
+  const btn = e.target.closest('[data-provider]');
+  if (btn) selectRoute({ mode: 'manual', pinnedProviderId: btn.dataset.provider, pinnedModel: btn.dataset.model });
+};
+$('auto').onclick = () => selectRoute({ mode: 'auto', pinnedProviderId: '', pinnedModel: '', tierMode: 'auto' });
+$('tier').onchange = e => selectRoute({ tierMode: e.target.value, pinnedModel: '' });
+$('search').oninput = renderModels;
+$('lock').onchange = async () => {
+  const lock = $('lock').checked;
+  try {
+    const patch = { fallbackOnPinnedError: !lock, blockMainFallback: true };
+    state.config = (await api('/api/routing', 'PATCH', patch)).config;
+    toast(lock ? 'Đã khóa nguồn. Gặp lỗi sẽ dừng.' : 'Cho phép đổi sang nguồn ngoài khác.', 'ok');
+  } catch (err) { error(err); }
+  renderStatus();
 };
 
-document.getElementById('btnCopyPrompt').onclick = async () => {
-  await navigator.clipboard.writeText(document.getElementById('claudePromptSnippet').textContent);
-  toast('Đã copy lệnh Claude Desktop!', 'ok');
+const labels = {
+  configured: 'đúng cấu hình', repaired: 'đã sửa', missing: 'chưa cài', mismatch: 'sai đường dẫn',
+  invalid: 'file JSON lỗi', unreadable: 'không có quyền truy cập',
 };
+function showShortcutStatus(result) {
+  $('shortcutStatus').textContent = ({
+    reading: 'Đã nhận Ctrl + Enter · Đang đọc ô chat',
+    review: 'Đang chờ duyệt yêu cầu trong QuotaWatch',
+    sending: 'Đang gửi qua router',
+    copy: 'Chờ sao chép tóm tắt vào đúng ô chat',
+  })[result.shortcutPhase] || ({
+    ready: 'Sẵn sàng trong Claude Desktop',
+    inactive: 'Bấm vào ô chat Claude để bật phím tắt',
+    offline: 'Chưa nhận tín hiệu QuotaWatch',
+  })[result.shortcut] || 'Chạy Cap-nhat-Router.cmd để bật phím tắt';
+}
 
-document.getElementById('btnCopyClaudeCode').onclick = async () => {
-  await navigator.clipboard.writeText(document.getElementById('claudeCodeSnippet').textContent);
-  toast('Đã copy lệnh PowerShell!', 'ok');
+async function scan(repair = false) {
+  const id = ++scanId;
+  try {
+    const result = await api('/api/claude', repair ? 'POST' : 'GET', repair ? {} : null);
+    if (id !== scanId || !state.connected) return;
+    if (result.legacy) {
+      const { routing, providers } = state.config;
+      const enabled = providers.filter(p => p.enabled && isConfigured(p));
+      const pinned = routing.mode === 'manual' && enabled.find(p => p.id === routing.pinnedProviderId);
+      const p = pinned || enabled[0];
+      if (p) result.next = { name: p.name, model: (pinned && routing.pinnedModel) || p.models[routing.tierMode] || p.model };
+      scanResult = result;
+      $('bridge').className = 'warn';
+      $('bridge').textContent = 'Router cũ đang chạy. Mở Cap-nhat-Router.cmd để bật quét MCP và chặn tự chuyển về Claude chính.';
+      $('repair').hidden = true;
+      renderStatus();
+      return;
+    }
+    const { live, profiles } = result;
+    showShortcutStatus(result);
+    $('useMemoryRow').hidden = !result.shortcut;
+    const modelsChanged = JSON.stringify(scanResult?.codexModels) !== JSON.stringify(result.codexModels);
+    const firstScan = !scanResult?.shortcut && result.shortcut;
+    scanResult = result;
+    if (firstScan && $('memoryPanel').open) refreshMemory().catch(error);
+    const configured = profiles.some(p => ['configured', 'repaired'].includes(p.status));
+    $('bridge').textContent = live ? 'MCP đang kết nối' : configured
+      ? 'Đã cấu hình · Chưa thấy tín hiệu MCP' : 'Chưa kết nối MCP';
+    $('bridge').className = live ? 'ok' : 'warn';
+    $('profiles').textContent = profiles.map(p => p.label + ' · ' + labels[p.status]).join('\n') || 'Chưa tìm thấy Claude Desktop.';
+    $('repair').hidden = live && !profiles.some(p => ['missing', 'mismatch'].includes(p.status)) && $('profiles').hidden;
+    if (repair) {
+      const fixed = profiles.some(p => p.status === 'repaired');
+      toast(fixed || configured ? 'Hãy thoát hẳn rồi mở lại Claude Desktop để nạp MCP.' : 'Chưa kết nối được. Xem kết quả quét.', fixed ? 'ok' : 'info');
+    }
+    if (modelsChanged) renderModels();
+    renderStatus();
+  } catch (err) {
+    if (id !== scanId) return;
+    scanResult = null;
+    $('bridge').textContent = 'Quét thất bại · ' + err.message;
+    $('bridge').className = 'bad';
+    renderStatus();
+  }
+}
+$('scan').onclick = () => { $('profiles').hidden = false; scan(); };
+$('repair').onclick = () => { $('profiles').hidden = false; scan(true); };
+setInterval(() => { if (state.connected) scan(); }, 10000);
+
+let memoryDraft = '';
+let editVersion = 0;
+let notesDirty = false;
+async function showSaved(id) {
+  $('outputModalText').textContent = (await api('/api/outputs/' + encodeURIComponent(id))).text;
+  $('outputModal').classList.remove('hidden');
+}
+
+async function loadThread() {
+  const id = $('thread').value;
+  const version = ++editVersion;
+  $('threadEditor').hidden = true;
+  notesDirty = false;
+  if (!id) return;
+  const record = await api('/api/memory?id=' + encodeURIComponent(id));
+  if (editVersion !== version) return;
+  $('threadName').value = record.title;
+  $('claudeContext').value = record.claudeContext || '';
+  $('notes').value = record.notes;
+  $('turns').replaceChildren();
+  for (const turn of record.turns.slice().reverse()) {
+    const row = document.createElement('details');
+    const summary = document.createElement('summary');
+    summary.textContent = turn.ask.slice(0, 90);
+    const content = document.createElement('p');
+    content.textContent = [turn.provider, turn.model, new Date(turn.at).toLocaleString('vi-VN'), turn.summary].join(' · ');
+    const open = document.createElement('button');
+    open.className = 'text-btn';
+    open.textContent = 'Xem kết quả đầy đủ';
+    open.onclick = () => showSaved(turn.outputId).catch(error);
+    row.append(summary, content, open);
+    $('turns').append(row);
+  }
+  $('threadEditor').hidden = false;
+}
+
+async function refreshMemory(selectId, orderOnly = false) {
+  if (!scanResult?.shortcut) return;
+  const data = await api('/api/memory');
+  const id = selectId ?? $('thread').value;
+  $('sourceOrder').textContent = data.sources.length
+    ? (data.locked ? 'Đã khóa · ' : 'Ưu tiên · ') + data.sources.join(' → ')
+    : 'Chưa có nguồn ngoài sẵn sàng.';
+  if (orderOnly) return;
+  $('thread').replaceChildren(new Option('Cuộc mới', ''));
+  for (const t of data.threads) {
+    $('thread').add(new Option(t.title + ' · ' + t.count + ' lượt · ' + t.id.slice(0, 6), t.id));
+  }
+  const exists = data.threads.some(t => t.id === id);
+  $('thread').value = exists ? id : '';
+  if (!notesDirty || !exists) await loadThread();
+}
+
+$('importClaude').onclick = () => navigator.clipboard.writeText(
+  'Gọi router_sync_context để lưu mục tiêu, quyết định, sở thích liên quan và việc đang làm trong cuộc chat này. '
+  + 'Không đưa thông tin bí mật vào. Dùng mã QR gần nhất của chính cuộc chat nếu có, nếu chưa có hãy tạo mới. '
+  + 'Chỉ trả về mã [QR:...] do công cụ cung cấp. Báo lỗi nếu không gọi được.'
+).then(() => toast('Dán yêu cầu vào đúng cuộc chat Claude để lấy ngữ cảnh.', 'ok')).catch(error);
+$('notes').oninput = $('threadName').oninput = $('claudeContext').oninput = () => { notesDirty = true; };
+$('thread').onchange = () => loadThread().catch(error);
+$('memoryPanel').ontoggle = () => { if ($('memoryPanel').open) refreshMemory().catch(error); };
+$('saveNotes').onclick = async () => {
+  try {
+    const id = $('thread').value;
+    await api('/api/memory', 'POST', { id, title: $('threadName').value, notes: $('notes').value, claudeContext: $('claudeContext').value });
+    notesDirty = false;
+    await refreshMemory(id);
+    toast('Đã lưu trí nhớ trên máy.', 'ok');
+  } catch (err) { error(err); }
 };
+$('forget').onclick = async () => {
+  if (!confirm('Xóa ghi chú và trí nhớ cuộc này? Các tệp kết quả đã lưu riêng vẫn còn.')) return;
+  try {
+    await api('/api/memory', 'POST', { id: $('thread').value, remove: true });
+    notesDirty = false;
+    await refreshMemory('');
+    toast('Đã xóa trí nhớ.', 'ok');
+  } catch (err) { error(err); }
+};
+$('copyDraft').onclick = () => navigator.clipboard.writeText(memoryDraft)
+  .then(() => toast('Dán vào cuộc chat Claude tương ứng.', 'ok')).catch(error);
 
-// Full Output Modal
-let fullOutputCache = '';
-document.getElementById('savedOutputsList').addEventListener('click', async (e) => {
-  const btn = e.target.closest('[data-view-output]');
-  if (!btn) return;
-  const out = await api(`/api/outputs/${encodeURIComponent(btn.dataset.viewOutput)}`);
-  fullOutputCache = out.text || '';
-  document.getElementById('outputModalTitle').textContent = out.title || out.id;
-  document.getElementById('outputModalText').textContent = fullOutputCache;
-  document.getElementById('outputModal').classList.remove('hidden');
+$('directForm').onsubmit = async e => {
+  e.preventDefault();
+  const prompt = $('prompt').value.trim();
+  if (!prompt || state.sending) return;
+  if (quotaControls.isPro()) return quotaControls.prepare(prompt);
+  const useMemory = $('useMemory').checked && !$('useMemoryRow').hidden;
+  if (useMemory && notesDirty) return toast('Lưu ghi chú trước khi gửi.', 'err');
+  state.sending = true;
+  $('copyDraft').hidden = true;
+  renderStatus();
+  $('reply').hidden = false;
+  $('reply').textContent = 'Đang gửi…';
+  try {
+    if (useMemory) {
+      const result = await api('/api/shortcut', 'POST', { prompt, id: $('thread').value });
+      memoryDraft = result.draft;
+      $('copyDraft').hidden = false;
+      $('reply').textContent = (await api('/api/outputs/' + encodeURIComponent(result.outputId))).text;
+      await refreshMemory(result.id);
+    } else {
+      const result = await api('/api/direct', 'POST', { prompt });
+      $('reply').textContent = result.text;
+    }
+  } catch (err) { $('reply').textContent = err.message; }
+  finally { state.sending = false; renderStatus(); }
+};
+$('readOutput').onclick = () => showSaved(state.output.id).catch(error);
+$('btnCloseOutputModal').onclick = () => $('outputModal').classList.add('hidden');
+$('btnCopyFullOutput').onclick = () => navigator.clipboard.writeText($('outputModalText').textContent).then(() => toast('Đã sao chép', 'ok')).catch(error);
+
+const quotaControls = createQuotaControls({ $, state, api, toast, error, fmtTime, renderStatus,
+  onMemorySaved: () => {
+    if ($('memoryPanel').open && !notesDirty) refreshMemory().catch(error);
+  },
 });
-document.getElementById('btnCloseOutputModal').onclick = () => document.getElementById('outputModal').classList.add('hidden');
-document.getElementById('btnCopyFullOutput').onclick = async () => {
-  await navigator.clipboard.writeText(fullOutputCache);
-  toast('Đã copy toàn bộ bài viết!', 'ok');
+const events = new EventSource('/api/events' + (mini ? '?mini=1' : ''));
+events.addEventListener('shortcut_status', e => showShortcutStatus(JSON.parse(e.data)));
+events.addEventListener('memory_updated', () => {
+  if ($('memoryPanel').open && !state.sending && !notesDirty) {
+    refreshMemory().catch(error);
+  }
+});
+events.onerror = () => {
+  state.connected = false;
+  scanResult = null;
+  renderStatus();
 };
-
-initTheme();
-connectSse();
+for (const type of ['snapshot', 'config_updated', 'health', 'request_start', 'request_update', 'request_finish', 'output_saved']) {
+  events.addEventListener(type, e => {
+    const d = JSON.parse(e.data);
+    if (type === 'snapshot') {
+      state.connected = true;
+      state.activeRequests = new Map(d.activeRequests.map(r => [r.id, r]));
+      state.latest = d.history[0];
+      quotaControls.snapshot(d.history);
+      lastGateway = [...d.activeRequests, ...d.history].find(r => r.source === 'proxy-anthropic');
+      lastMcp = null;
+      const recent = [...d.activeRequests, ...d.history].find(r =>
+        r.source.startsWith('mcp') && (!pendingTag || r.promptPreview?.startsWith(pendingTag)));
+      if (recent) observeMcp(recent);
+      state.output = d.savedOutputs[0];
+    }
+    if (d.stats) state.stats = d.stats;
+    if (d.health) state.health = d.health;
+    if (d.config) {
+      state.config = d.config;
+      renderModels();
+    }
+    if (d.output) state.output = d.output;
+    if (d.request) {
+      observeMcp(d.request);
+      if (d.request.source === 'proxy-anthropic') lastGateway = d.request;
+      if (type === 'request_finish') {
+        state.activeRequests.delete(d.request.id);
+        state.latest = d.request;
+        quotaControls.finished(d.request);
+        if (d.request.status === 'completed') toast('✓ ' + sourceOf(d.request) + ' · ' + d.request.activeProviderName, 'ok');
+      } else state.activeRequests.set(d.request.id, d.request);
+    }
+    if (d.config || d.health) {
+      usageByProvider();
+      renderProviders();
+      if ($('memoryPanel').open) refreshMemory(undefined, true).catch(error);
+      scan();
+    }
+    renderStatus();
+  });
+}

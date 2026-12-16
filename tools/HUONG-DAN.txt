@@ -1,7 +1,7 @@
 ﻿Tool Rotate Quota • Công cụ Windows
 
 Dashboard.url mở bảng điều khiển khi router đang chạy. Nếu chưa chạy, dùng start.bat trong thư mục dự án.
-QuotaWatch\Mo-QuotaWatch.cmd mở bản đã cài trong LocalAppData. Cai-QuotaWatch.cmd dùng để cài lại.
+QuotaWatch\Mo-QuotaWatch.cmd mở popup chung với dashboard. Chạy Cap-nhat-Router.cmd ở thư mục dự án để cập nhật, sau đó thoát hẳn và mở lại Claude Desktop.
 Router-Fast\Router-Fast.cmd giảm thời gian chờ Antigravity xuống tối đa 20 giây và Codex 35 giây. Tác vụ dài cũng chịu giới hạn này.
 Cloudflare chứa liên kết xem tình trạng và quản lý Worker. Không dùng trang trạng thái làm URL MCP. Kết nối Claude còn chờ thiết lập.
 Archive\AI-Router-Companion là phiên bản cũ. Tránh chạy đồng thời với QuotaWatch để không mở hai bảng.

@@ -1,0 +1,70 @@
+const {strict: assert}=require('node:assert');
+const fs=require('node:fs'),os=require('node:os'),path=require('node:path');
+let chromium;
+try { ({chromium}=require('playwright')); } catch {
+  ({chromium}=require(path.join(process.env.APPDATA,'npm/node_modules/@playwright/cli/node_modules/playwright')));
+}
+(async()=>{
+ const {createRouterServer}=await import('../src/server.mjs');
+ const dir=fs.mkdtempSync(path.join(os.tmpdir(),'qr-modes-'));
+ const configPath=path.join(dir,'config.json');
+ fs.writeFileSync(configPath,JSON.stringify({routing:{mode:'manual',pinnedProviderId:'test',pinnedModel:'custom',blockMainFallback:true},providers:[{type:'anthropic-api',name:'Test',id:'test',enabled:false,apiKeys:[{key:'fake-key'}]}]}));
+ const {server,state,configStore,memory}=createRouterServer({configPath});
+ await new Promise(r=>server.listen(0,'127.0.0.1',r));
+ const url='http://127.0.0.1:'+server.address().port;
+ const browser=await chromium.launch({headless:true});
+ try {
+   const context=await browser.newContext({viewport:{width:350,height:780}});
+   const errors=[],web=[];
+   await context.route('https://claude.ai/**',route=>{web.push(route.request().url());return route.fulfill({body:'Mock Pro'});});
+   await context.addInitScript(()=>Object.defineProperty(navigator,'clipboard',{value:{writeText:async text=>{window.testCopy=text}}}));
+   const pages=await Promise.all(['/?mini=1','/'].map(async suffix=>{
+     const page=await context.newPage();
+     page.on('pageerror',e=>errors.push(e.message));page.setDefaultTimeout(5500);
+     await page.goto(url+suffix);await page.waitForSelector('[data-quota=hybrid][aria-pressed=true]');
+     return page;
+   }));
+   const [p,d]=pages;
+   const post=async()=>fetch(url+'/v1/messages',{method:'POST',body:JSON.stringify({tools:[{name:'test'}],messages:[{role:'user',content:'probe-test'}]})});
+   const fail=await post();assert.equal(fail.status,503);assert.match(await fail.text(),/Hybrid/);
+   await p.waitForSelector('#quotaAlert');assert.deepEqual(web,[]);
+   assert.ok(await p.evaluate(()=>document.documentElement.scrollWidth<=innerWidth));
+   await p.click('#reviewContext');
+   await p.selectOption('#transferSource','request/'+state.history[0].id);
+   await p.click('#loadContext');
+   assert.match(await p.inputValue('#contextDraft'),/probe-test/);
+   await p.fill('#contextDraft','Topic demo. password: SECRET123');
+   await p.click('#copyContext');
+   assert.equal(await p.evaluate(()=>window.testCopy),undefined);
+   await p.click('#copyContext');
+   assert.doesNotMatch(await p.evaluate(()=>window.testCopy),/SECRET123/);
+   await p.click('#saveContext');
+   await p.waitForSelector('option[value^="memory/"]',{state:'attached'});
+   assert.equal(memory.list().length,1);assert.ok(!memory.read(memory.list()[0].id).claudeContext.includes('SECRET123'));
+   await p.selectOption('#transferSource','memory/'+memory.list()[0].id);
+   await p.fill('#contextDraft','New draft');
+   await p.click('#loadContext');
+   await p.waitForFunction(()=>document.querySelector('#contextDraft').value.includes('Topic demo'));
+   await p.click('[data-quota=gateway]');
+   await d.waitForSelector('[data-quota=gateway][aria-pressed=true]');
+   assert.equal(await d.isVisible('#openPro'),false);
+   assert.doesNotMatch(await (await post()).text(),/Hybrid/);
+   assert.equal(await p.isVisible('#quotaAlert'),false);
+   const popup=p.waitForEvent('popup');
+   await p.click('[data-quota=pro]');await popup;
+   await d.waitForSelector('[data-quota=pro][aria-pressed=true]');
+   assert.deepEqual(web,['https://claude.ai/new']);
+   await p.click('#direct summary');await p.fill('#prompt','Pro draft');await p.click('#send');
+   assert.match(await p.inputValue('#contextDraft'),/Pro draft/);
+   assert.equal(state.stats.totalRequests,2);
+   await p.reload();await p.waitForSelector('[data-quota=pro][aria-pressed=true]');
+   assert.equal(web.length,1);
+   await p.click('[data-quota=hybrid]');
+   await d.waitForSelector('[data-quota=hybrid][aria-pressed=true]');
+   const cfg=configStore.get();
+   assert.equal(cfg.routing.pinnedModel,'custom');assert.equal(cfg.routing.mode,'manual');
+   assert.equal(cfg.providers[0].apiKeys[0].key,'fake-key');assert.equal(cfg.routing.blockMainFallback,true);
+   assert.deepEqual(errors,[]);
+   console.log('PASS: Hybrid alert, opt-in handoff, redaction, memory, Pro draft, sync, persistence, no secret transfer, compact layout');
+ } finally {await browser.close();server.close();}
+})().catch(e=>{console.error(e);process.exitCode=1;});
